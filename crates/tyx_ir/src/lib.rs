@@ -1,8 +1,18 @@
+#![no_std]
+
+extern crate alloc;
+
+use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fmt;
 
 mod compat;
+mod fingerprint;
 
 pub use compat::{Break, Compat, compat};
 
@@ -283,10 +293,10 @@ impl fmt::Display for ParseTyError {
     }
 }
 
-impl std::error::Error for ParseTyError {}
+impl core::error::Error for ParseTyError {}
 
 /// Also accepts the Rust spellings `String`, `Box<T>`, `Arc<T>`, `Rc<T>`, `HashSet`/`BTreeSet` and `HashMap`/`BTreeMap`.
-impl std::str::FromStr for Ty {
+impl core::str::FromStr for Ty {
     type Err = ParseTyError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
@@ -444,7 +454,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 impl Schema {
     /// Combines schemas exported by several binaries; a name may repeat only with an identical definition.
@@ -505,6 +515,18 @@ impl Schema {
 
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
         serde_json::from_str(json)
+    }
+
+    /// Deterministic BLAKE3 fingerprint of the schema, independent of type declaration order and Rust module paths.
+    #[must_use]
+    pub fn fingerprint(&self) -> [u8; 32] {
+        fingerprint::schema(self)
+    }
+
+    /// Deterministic BLAKE3 fingerprint of a named type and its transitive dependencies; `None` if `name` is undefined.
+    #[must_use]
+    pub fn fingerprint_of(&self, name: &str) -> Option<[u8; 32]> {
+        fingerprint::def(self, name)
     }
 }
 

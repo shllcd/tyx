@@ -1,5 +1,9 @@
-use std::collections::HashSet;
-use std::fmt;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
 
 use crate::{Def, Field, Fields, Payload, Schema, Shape, Ty, Variant, variant_indexes};
 
@@ -33,14 +37,14 @@ pub fn compat(old: &Schema, new: &Schema) -> Vec<Break> {
 pub struct Compat<'s> {
     old: &'s Schema,
     new: &'s Schema,
-    seen: HashSet<(String, String)>,
+    seen: BTreeSet<(String, String)>,
     breaks: Vec<Break>,
 }
 
 impl<'s> Compat<'s> {
     #[must_use]
     pub fn new(old: &'s Schema, new: &'s Schema) -> Self {
-        Self { old, new, seen: HashSet::new(), breaks: Vec::new() }
+        Self { old, new, seen: BTreeSet::new(), breaks: Vec::new() }
     }
 
     #[must_use]
@@ -201,6 +205,7 @@ fn resolve(schema: &Schema, ty: &Ty) -> Ty {
 mod tests {
     use super::*;
     use crate::Variant;
+    use alloc::vec;
 
     fn field(name: &str, ty: Ty, optional: bool, default: bool) -> Field {
         Field { name: name.to_owned(), ty, optional, default }
