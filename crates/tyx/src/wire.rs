@@ -1,4 +1,5 @@
-use std::fmt;
+use alloc::vec::Vec;
+use core::fmt;
 
 const MAX_VARINT_BYTES: usize = 10;
 
@@ -20,6 +21,7 @@ fn spread_varint_groups(value: u64) -> u64 {
 pub enum Error {
     Eof,
     VarintOverflow,
+    ZeroValue,
     InvalidBool(u8),
     InvalidUtf8,
     InvalidTimestamp,
@@ -36,6 +38,7 @@ impl fmt::Display for Error {
         match self {
             Self::Eof => f.write_str("unexpected end of input"),
             Self::VarintOverflow => f.write_str("varint does not fit its type"),
+            Self::ZeroValue => f.write_str("expected non-zero integer"),
             Self::InvalidBool(byte) => write!(f, "invalid bool byte {byte:#04x}"),
             Self::InvalidUtf8 => f.write_str("invalid utf-8 in string"),
             Self::InvalidTimestamp => f.write_str("timestamp out of range"),
@@ -49,7 +52,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 impl From<Vec<u8>> for Writer {
     fn from(buf: Vec<u8>) -> Self {

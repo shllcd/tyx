@@ -1,8 +1,18 @@
 use crate::SeqRef;
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
-use std::sync::Arc;
+use alloc::borrow::{Cow, ToOwned};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::num::{
+    NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroIsize,
+    NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize,
+};
+#[cfg(feature = "std")]
+use std::collections::{HashMap, HashSet};
 use tyx_ir::{Def, Error, Schema, Shape, Ty};
 
 pub trait Type {
@@ -119,10 +129,15 @@ leaf! {
     () => Unit, bool => Bool,
     u8 => U8, u16 => U16, u32 => U32, u64 => U64, usize => U64,
     i8 => I8, i16 => I16, i32 => I32, i64 => I64, isize => I64,
+    NonZeroU8 => U8, NonZeroU16 => U16, NonZeroU32 => U32, NonZeroU64 => U64, NonZeroUsize => U64,
+    NonZeroI8 => I8, NonZeroI16 => I16, NonZeroI32 => I32, NonZeroI64 => I64, NonZeroIsize => I64,
     f32 => F32, f64 => F64,
     str => Str, String => Str,
     crate::Json => Json,
 }
+
+#[cfg(feature = "bytes")]
+leaf!(bytes::Bytes => Bytes);
 
 #[cfg(feature = "uuid")]
 leaf!(uuid::Uuid => Uuid);
@@ -175,6 +190,12 @@ impl<T: Type> Type for Vec<T> {
     }
 }
 
+impl<T: Type> Type for VecDeque<T> {
+    fn ty(reg: &mut Registry) -> Ty {
+        Ty::seq(T::ty(reg))
+    }
+}
+
 impl<T: Type> Type for [T] {
     fn ty(reg: &mut Registry) -> Ty {
         Ty::seq(T::ty(reg))
@@ -187,6 +208,7 @@ impl<T: Type> Type for SeqRef<'_, T> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<T: Type, S> Type for HashSet<T, S> {
     fn ty(reg: &mut Registry) -> Ty {
         Ty::Set { of: Box::new(T::ty(reg)) }
@@ -199,6 +221,7 @@ impl<T: Type, const N: usize> Type for [T; N] {
     }
 }
 
+#[cfg(feature = "std")]
 impl<K: Type, V: Type, S> Type for HashMap<K, V, S> {
     fn ty(reg: &mut Registry) -> Ty {
         Ty::Map { key: Box::new(K::ty(reg)), value: Box::new(V::ty(reg)) }

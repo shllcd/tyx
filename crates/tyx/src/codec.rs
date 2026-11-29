@@ -1,11 +1,21 @@
 use crate::wire::{Error, Reader, Writer};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
+use alloc::borrow::{Cow, ToOwned};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+use core::marker::PhantomData;
+use core::num::{
+    NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroIsize,
+    NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize,
+};
+#[cfg(feature = "std")]
+use std::collections::{HashMap, HashSet};
+#[cfg(feature = "std")]
 use std::hash::{BuildHasher, Hash};
-use std::marker::PhantomData;
-use std::rc::Rc;
-use std::sync::Arc;
 
 pub trait Encode {
     fn encode(&self, w: &mut Writer);
@@ -39,7 +49,7 @@ pub trait Decode<'de>: Sized {
     #[inline]
     fn decode_array<const N: usize>(r: &mut Reader<'de>) -> Result<[Self; N], Error> {
         let mut error = None;
-        let items: [Option<Self>; N] = std::array::from_fn(|_| match error {
+        let items: [Option<Self>; N] = core::array::from_fn(|_| match error {
             Some(_) => None,
             None => Self::decode(r).map_err(|e| error = Some(e)).ok(),
         });
@@ -199,6 +209,29 @@ macro_rules! signed {
 unsigned!(u16, u32, u64, usize);
 signed!(i16, i32, i64, isize);
 
+macro_rules! non_zero {
+    ($($ty:ty => $inner:ty),+ $(,)?) => {$(
+        impl Encode for $ty {
+            #[inline]
+            fn encode(&self, w: &mut Writer) {
+                self.get().encode(w);
+            }
+        }
+
+        impl Decode<'_> for $ty {
+            #[inline]
+            fn decode(r: &mut Reader<'_>) -> Result<Self, Error> {
+                Self::new(<$inner>::decode(r)?).ok_or(Error::ZeroValue)
+            }
+        }
+    )+};
+}
+
+non_zero! {
+    NonZeroU8 => u8, NonZeroU16 => u16, NonZeroU32 => u32, NonZeroU64 => u64, NonZeroUsize => usize,
+    NonZeroI8 => i8, NonZeroI16 => i16, NonZeroI32 => i32, NonZeroI64 => i64, NonZeroIsize => isize,
+}
+
 macro_rules! float {
     ($($ty:ty),+) => {$(
         impl Encode for $ty {
@@ -229,7 +262,7 @@ impl Encode for str {
 impl<'de: 'a, 'a> Decode<'de> for &'a str {
     #[inline]
     fn decode(r: &mut Reader<'de>) -> Result<Self, Error> {
-        std::str::from_utf8(r.len_prefixed()?).map_err(|_| Error::InvalidUtf8)
+        core::str::from_utf8(r.len_prefixed()?).map_err(|_| Error::InvalidUtf8)
     }
 }
 
@@ -441,6 +474,23 @@ impl<'de, T: Decode<'de>> Decode<'de> for Vec<T> {
     }
 }
 
+impl<T: Encode> Encode for VecDeque<T> {
+    #[inline]
+    fn encode(&self, w: &mut Writer) {
+        w.varint(self.len() as u64);
+        let (front, back) = self.as_slices();
+        T::encode_slice(front, w);
+        T::encode_slice(back, w);
+    }
+}
+
+impl<'de, T: Decode<'de>> Decode<'de> for VecDeque<T> {
+    #[inline]
+    fn decode(r: &mut Reader<'de>) -> Result<Self, Error> {
+        Vec::<T>::decode(r).map(Self::from)
+    }
+}
+
 macro_rules! shared_slice {
     ($($ptr:ident),+) => {$(
         impl<'de, T: Decode<'de>> Decode<'de> for $ptr<[T]> {
@@ -613,12 +663,14 @@ fn decode_pairs<'de, K: Decode<'de>, V: Decode<'de>, C: FromIterator<(K, V)>>(r:
     (0..count).map(|_| Ok((K::decode(r)?, V::decode(r)?))).collect()
 }
 
+#[cfg(feature = "std")]
 impl<T: Encode, S> Encode for HashSet<T, S> {
     fn encode(&self, w: &mut Writer) {
         encode_iter(w, self.len(), self.iter());
     }
 }
 
+#[cfg(feature = "std")]
 impl<'de, T: Decode<'de> + Eq + Hash, S: BuildHasher + Default> Decode<'de> for HashSet<T, S> {
     fn decode(r: &mut Reader<'de>) -> Result<Self, Error> {
         let count = r.count()?;
@@ -642,12 +694,14 @@ impl<'de, T: Decode<'de> + Ord> Decode<'de> for BTreeSet<T> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<K: Encode, V: Encode, S> Encode for HashMap<K, V, S> {
     fn encode(&self, w: &mut Writer) {
         encode_pairs(w, self.len(), self.iter());
     }
 }
 
+#[cfg(feature = "std")]
 impl<'de, K: Decode<'de> + Eq + Hash, V: Decode<'de>, S: BuildHasher + Default> Decode<'de> for HashMap<K, V, S> {
     fn decode(r: &mut Reader<'de>) -> Result<Self, Error> {
         let count = r.count()?;
@@ -697,6 +751,22 @@ tuple!(A, B, C);
 tuple!(A, B, C, D);
 tuple!(A, B, C, D, E);
 tuple!(A, B, C, D, E, F);
+
+#[cfg(feature = "bytes")]
+impl Encode for bytes::Bytes {
+    #[inline]
+    fn encode(&self, w: &mut Writer) {
+        w.len_prefixed(self);
+    }
+}
+
+#[cfg(feature = "bytes")]
+impl Decode<'_> for bytes::Bytes {
+    #[inline]
+    fn decode(r: &mut Reader<'_>) -> Result<Self, Error> {
+        r.len_prefixed().map(Self::copy_from_slice)
+    }
+}
 
 #[cfg(feature = "uuid")]
 impl Encode for uuid::Uuid {

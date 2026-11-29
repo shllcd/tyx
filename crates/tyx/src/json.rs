@@ -8,8 +8,13 @@
 //! string keys are objects and other maps are arrays of `[key, value]`. An optional field is
 //! absent from the object when it is absent on the wire.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
 
 use serde_json::{Map, Number, Value};
 use time::OffsetDateTime;
@@ -31,7 +36,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 pub struct Codec<'s> {
     types: BTreeMap<&'s str, &'s Def>,
@@ -83,7 +88,7 @@ fn parse_hex(text: &str) -> Option<Vec<u8>> {
     if !odd.is_empty() {
         return None;
     }
-    pairs.iter().map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect()
+    pairs.iter().map(|pair| u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()).collect()
 }
 
 fn parse_uuid(text: &str) -> Option<[u8; 16]> {
@@ -93,7 +98,7 @@ fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     }
     let mut out = [0u8; 16];
     for (slot, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
-        *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+        *slot = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(out)
 }

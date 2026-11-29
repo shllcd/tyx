@@ -1,3 +1,11 @@
+#![no_std]
+
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+use alloc::vec::Vec;
+
 mod codec;
 #[cfg(feature = "json")]
 pub mod json;
@@ -21,7 +29,7 @@ pub fn to_vec<T: Encode + ?Sized>(value: &T) -> Vec<u8> {
 
 /// Appends the encoding of `value` to `buf`, reusing its capacity.
 pub fn encode_into<T: Encode + ?Sized>(value: &T, buf: &mut Vec<u8>) {
-    let mut w = Writer::from(std::mem::take(buf));
+    let mut w = Writer::from(core::mem::take(buf));
     value.encode(&mut w);
     *buf = w.into_vec();
 }
@@ -34,6 +42,8 @@ pub fn from_slice<'de, T: Decode<'de>>(bytes: &'de [u8]) -> Result<T, Error> {
 
 #[doc(hidden)]
 pub mod __private {
+    pub use alloc::borrow::ToOwned;
+    pub use alloc::vec;
     #[cfg(feature = "export")]
     pub use crate::schema::Export;
     #[cfg(feature = "export")]
