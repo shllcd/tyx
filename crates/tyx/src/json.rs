@@ -2,7 +2,8 @@
 //! tools that hold bytes and a type name but not the type itself.
 //!
 //! Field and variant names are the Rust ones; enums are externally tagged (`"Unit"`,
-//! `{"Variant": payload}`; an `other` variant holding the index reads `{"Other": 7}`), uuids are
+//! `{"Variant": payload}`; an `other` variant holding the index reads `{"Other": 7}`), or
+//! internally tagged (`{"tag": "Variant", ...}`) when `#[tyx(tag = "...")]` is set; uuids are
 //! hyphenated strings, bytes are lowercase hex strings, timestamps are RFC 3339, maps with
 //! string keys are objects and other maps are arrays of `[key, value]`. An optional field is
 //! absent from the object when it is absent on the wire.
@@ -238,7 +239,76 @@ impl<'s> Cursor<'_, 's> {
         match &def.shape {
             Shape::Newtype { ty } => self.write(w, ty, args, value),
             Shape::Struct { fields } => self.write_fields(w, fields, args, value),
-            Shape::Enum { variants, other, .. } => self.write_enum(w, name, variants, *other, args, value),
+            Shape::Enum { variants, tag: Some(tag_field), .. } => self.write_tagged_enum(w, name, variants, tag_field, args, value),
+            Shape::Enum { variants, tag: None, other } => self.write_enum(w, name, variants, *other, args, value),
+        }
+    }
+
+    fn write_tagged_enum(
+        &mut self,
+        w: &mut Writer,
+        name: &str,
+        variants: &[Variant],
+        tag_field: &str,
+        args: &[Ty],
+        value: &Value,
+    ) -> Result<(), Error> {
+        let Some(entries) = value.as_object() else {
+            return Err(self.fail(format_args!("expected an object with `{tag_field}` for `{name}`")));
+        };
+        let Some(variant_name) = entries.get(tag_field).and_then(Value::as_str) else {
+            return Err(self.fail(format_args!("missing string `{tag_field}` for `{name}`")));
+        };
+
+        let indexes = variant_indexes(variants.iter().map(|variant| variant.index));
+        let found = indexes.zip(variants).find(|(_, variant)| variant.name == variant_name);
+        let Some((index, variant)) = found else {
+            return Err(self.fail(format_args!("`{variant_name}` is not a variant of `{name}`")));
+        };
+
+        let mut rest = entries.clone();
+        rest.remove(tag_field);
+
+        self.scoped(format!(".{variant_name}"), |cursor| cursor.write_tagged_payload(w, index, &variant.payload, args, rest))
+    }
+
+    fn write_tagged_payload(
+        &mut self,
+        w: &mut Writer,
+        index: u32,
+        payload: &Payload,
+        args: &[Ty],
+        rest: Map<String, Value>,
+    ) -> Result<(), Error> {
+        match payload {
+            Payload::Unit if rest.is_empty() => {
+                w.tag(index, false);
+                Ok(())
+            }
+            Payload::Unit => Err(self.fail("unit variant takes no payload")),
+            Payload::Newtype { ty } if self.is_unit_payload(ty, args) => {
+                if !rest.is_empty() {
+                    return Err(self.fail("unit variant takes no payload"));
+                }
+                w.tag(index, true);
+                let frame = w.begin(0);
+                let empty = empty_value(&ty.substitute(args));
+                self.write(w, ty, args, &empty)?;
+                w.end(frame);
+                Ok(())
+            }
+            Payload::Newtype { ty } => {
+                w.tag(index, true);
+                let frame = w.begin(0);
+                self.write(w, ty, args, &Value::Object(rest))?;
+                w.end(frame);
+                Ok(())
+            }
+            Payload::Fields { fields: fields @ Fields::Named(_) } => {
+                w.tag(index, true);
+                self.write_fields(w, fields, args, &Value::Object(rest))
+            }
+            Payload::Fields { fields: Fields::Tuple(_) } => Err(self.fail("internally tagged enum cannot have a tuple variant")),
         }
     }
 
@@ -423,7 +493,7 @@ impl<'s> Cursor<'_, 's> {
         match &def.shape {
             Shape::Newtype { ty } => self.read(r, ty, args),
             Shape::Struct { fields } => self.read_fields(r, fields, args),
-            Shape::Enum { variants, other, .. } => self.read_enum(r, name, variants, *other, args),
+            Shape::Enum { variants, tag, other } => self.read_enum(r, name, variants, tag.as_deref(), *other, args),
         }
     }
 
@@ -432,6 +502,7 @@ impl<'s> Cursor<'_, 's> {
         r: &mut Reader<'_>,
         name: &str,
         variants: &[Variant],
+        tag: Option<&str>,
         other: Option<usize>,
         args: &[Ty],
     ) -> Result<Value, Error> {
@@ -445,26 +516,89 @@ impl<'s> Cursor<'_, 's> {
             if has_payload {
                 self.wire(r.skip_frame())?;
             }
-            return match other.and_then(|other| variants.get(other)) {
-                Some(fallback) if fallback.payload == Payload::Unit => Ok(Value::String(fallback.name.clone())),
-                Some(fallback) => Ok(Value::Object(Map::from_iter([(fallback.name.clone(), Value::from(index))]))),
-                None => Err(self.fail(format_args!("`{name}` has no variant {index}"))),
-            };
+            let fallback = other.and_then(|other| variants.get(other));
+            return self.read_unknown_variant(name, index, fallback, tag);
         };
 
-        self.scoped(format!(".{}", variant.name), |cursor| {
-            let payload = match (&variant.payload, has_payload) {
-                (Payload::Unit, false) => return Ok(Value::String(variant.name.clone())),
-                (Payload::Newtype { ty }, true) => {
-                    let (mut body, _) = cursor.wire(r.frame())?;
-                    cursor.read(&mut body, ty, args)?
-                }
-                (Payload::Fields { fields }, true) => cursor.read_fields(r, fields, args)?,
-                (Payload::Unit, true) => return Err(cursor.fail("unexpected payload on a unit variant")),
-                (_, false) => return Err(cursor.fail("missing payload")),
-            };
-            Ok(Value::Object(Map::from_iter([(variant.name.clone(), payload)])))
-        })
+        self.scoped(format!(".{}", variant.name), |cursor| cursor.read_variant(r, variant, tag, has_payload, args))
+    }
+
+    fn read_unknown_variant(&self, name: &str, index: u32, fallback: Option<&Variant>, tag: Option<&str>) -> Result<Value, Error> {
+        let Some(fallback) = fallback else {
+            return Err(self.fail(format_args!("`{name}` has no variant {index}")));
+        };
+        match (fallback.payload == Payload::Unit, tag) {
+            (true, Some(tag_field)) => Ok(tagged_unit(tag_field, &fallback.name)),
+            (false, Some(_)) => Err(self.fail("internally tagged enum cannot hold an unknown index")),
+            (true, None) => Ok(Value::String(fallback.name.clone())),
+            (false, None) => {
+                let entry = (fallback.name.clone(), Value::from(index));
+                Ok(Value::Object(Map::from_iter([entry])))
+            }
+        }
+    }
+
+    fn read_variant(
+        &mut self,
+        r: &mut Reader<'_>,
+        variant: &Variant,
+        tag: Option<&str>,
+        has_payload: bool,
+        args: &[Ty],
+    ) -> Result<Value, Error> {
+        match (&variant.payload, has_payload) {
+            (Payload::Unit, false) => Ok(match tag {
+                Some(tag_field) => tagged_unit(tag_field, &variant.name),
+                None => Value::String(variant.name.clone()),
+            }),
+            (Payload::Newtype { ty }, true) => {
+                let (mut body, _) = self.wire(r.frame())?;
+                let value = self.read(&mut body, ty, args)?;
+                let is_unit = self.is_unit_payload(ty, args);
+                self.wrap_variant(tag, &variant.name, value, is_unit)
+            }
+            (Payload::Fields { fields }, true) => {
+                let value = self.read_fields(r, fields, args)?;
+                self.wrap_variant(tag, &variant.name, value, false)
+            }
+            (Payload::Unit, true) => Err(self.fail("unexpected payload on a unit variant")),
+            (_, false) => Err(self.fail("missing payload")),
+        }
+    }
+
+    fn wrap_variant(&self, tag: Option<&str>, name: &str, value: Value, is_unit: bool) -> Result<Value, Error> {
+        let Some(tag_field) = tag else {
+            return Ok(Value::Object(Map::from_iter([(name.to_owned(), value)])));
+        };
+        if is_unit {
+            return Ok(tagged_unit(tag_field, name));
+        }
+        self.tagged_object(tag_field, name, value)
+    }
+
+    fn is_unit_payload(&self, ty: &Ty, env: &[Ty]) -> bool {
+        match ty.substitute(env) {
+            Ty::Unit => true,
+            Ty::Named { name, args } => match self.codec.types.get(name.as_str()).map(|def| &def.shape) {
+                Some(Shape::Struct { fields: Fields::Tuple(fields) }) => fields.is_empty(),
+                Some(Shape::Newtype { ty }) => self.is_unit_payload(ty, &args),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn tagged_object(&self, tag_field: &str, variant: &str, payload: Value) -> Result<Value, Error> {
+        let Value::Object(entries) = payload else {
+            return Err(self.fail("internally tagged enum variant must be a unit or object"));
+        };
+        if entries.contains_key(tag_field) {
+            return Err(self.fail(format_args!("variant payload collides with tag field `{tag_field}`")));
+        }
+        let mut map = Map::with_capacity(entries.len() + 1);
+        map.insert(tag_field.to_owned(), Value::String(variant.to_owned()));
+        map.extend(entries);
+        Ok(Value::Object(map))
     }
 
     fn read_fields(&mut self, r: &mut Reader<'_>, fields: &Fields, env: &[Ty]) -> Result<Value, Error> {
@@ -488,6 +622,14 @@ impl<'s> Cursor<'_, 's> {
             Fields::Tuple(_) => Value::Array(items),
         })
     }
+}
+
+fn empty_value(ty: &Ty) -> Value {
+    if *ty == Ty::Unit { Value::Null } else { Value::Array(Vec::new()) }
+}
+
+fn tagged_unit(tag_field: &str, variant: &str) -> Value {
+    Value::Object(Map::from_iter([(tag_field.to_owned(), Value::String(variant.to_owned()))]))
 }
 
 fn float_value(x: f64) -> Value {
