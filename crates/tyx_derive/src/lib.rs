@@ -29,6 +29,12 @@ struct FieldAttrs {
     default: bool,
     skip: bool,
     unknown: bool,
+    with: Option<syn::Path>,
+}
+
+struct NewtypeField {
+    ty: Type,
+    with: Option<syn::Path>,
 }
 
 struct FieldInfo {
@@ -67,7 +73,7 @@ impl FieldSet {
 
 enum VariantKind {
     Unit,
-    Newtype(Box<Type>),
+    Newtype(Box<NewtypeField>),
     Fields(FieldSet),
 }
 
@@ -86,7 +92,7 @@ impl VariantInfo {
 }
 
 enum Body {
-    Newtype(Box<Type>),
+    Newtype(Box<NewtypeField>),
     Struct(FieldSet),
     Enum(Vec<VariantInfo>),
 }
@@ -121,9 +127,7 @@ fn body(input: &DeriveInput) -> syn::Result<Body> {
     match &input.data {
         Data::Struct(data) => match &data.fields {
             Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
-                let field = &unnamed.unnamed[0];
-                reject_field_attrs(&field.attrs)?;
-                Ok(Body::Newtype(Box::new(field.ty.clone())))
+                Ok(Body::Newtype(Box::new(newtype_field(&unnamed.unnamed[0])?)))
             }
             fields => Ok(Body::Struct(field_set(fields)?)),
         },
@@ -163,8 +167,7 @@ fn variant_kind(fields: &Fields) -> syn::Result<VariantKind> {
     match fields {
         Fields::Unit => Ok(VariantKind::Unit),
         Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
-            reject_field_attrs(&unnamed.unnamed[0].attrs)?;
-            Ok(VariantKind::Newtype(Box::new(unnamed.unnamed[0].ty.clone())))
+            Ok(VariantKind::Newtype(Box::new(newtype_field(&unnamed.unnamed[0])?)))
         }
         fields => Ok(VariantKind::Fields(field_set(fields)?)),
     }
@@ -234,8 +237,11 @@ fn field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
                 parsed.skip = true;
             } else if meta.path.is_ident("unknown") {
                 parsed.unknown = true;
+            } else if meta.path.is_ident("with") {
+                let path: LitStr = meta.value()?.parse()?;
+                parsed.with = Some(path.parse()?);
             } else {
-                return Err(meta.error("expected `default`, `skip` or `unknown`"));
+                return Err(meta.error("expected `default`, `skip`, `unknown` or `with`"));
             }
             Ok(())
         })?;
@@ -243,11 +249,12 @@ fn field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
     Ok(parsed)
 }
 
-fn reject_field_attrs(attrs: &[Attribute]) -> syn::Result<()> {
-    match attrs.iter().find(|attr| attr.path().is_ident("tyx")) {
-        Some(attr) => Err(syn::Error::new_spanned(attr, "newtypes are transparent and take no #[tyx] field attributes")),
-        None => Ok(()),
+fn newtype_field(field: &syn::Field) -> syn::Result<NewtypeField> {
+    let attrs = field_attrs(&field.attrs)?;
+    if attrs.default || attrs.skip || attrs.unknown {
+        return Err(syn::Error::new_spanned(field, "newtypes only support #[tyx(with = \"...\")]"));
     }
+    Ok(NewtypeField { ty: field.ty.clone(), with: attrs.with })
 }
 
 fn variant_is_other(attrs: &[Attribute]) -> syn::Result<bool> {
@@ -279,6 +286,10 @@ fn field_set(fields: &Fields) -> syn::Result<FieldSet> {
         }
         if attrs.unknown && (attrs.default || attrs.skip || index + 1 != fields.len()) {
             return Err(syn::Error::new_spanned(field, "#[tyx(unknown)] goes alone on the last field"));
+        }
+        if attrs.with.is_some() && (attrs.skip || attrs.unknown) {
+            let msg = "#[tyx(with)] cannot be combined with skip or unknown";
+            return Err(syn::Error::new_spanned(field, msg));
         }
         infos.push(FieldInfo { member, name, ty: field.ty.clone(), optional_inner, attrs, binding: format_ident!("__field{index}") });
     }
@@ -337,12 +348,15 @@ fn with_bound(generics: &Generics, bound: &TokenStream) -> Generics {
 
 fn quote_option(value: Option<impl ToTokens>) -> TokenStream {
     match value {
-        Some(value) => quote!(::std::option::Option::Some(#value)),
-        None => quote!(::std::option::Option::None),
+        Some(value) => quote!(::core::option::Option::Some(#value)),
+        None => quote!(::core::option::Option::None),
     }
 }
 
-fn describe(params: &[Ident], ty: &Type) -> TokenStream {
+fn describe(params: &[Ident], ty: &Type, with: Option<&syn::Path>) -> TokenStream {
+    if let Some(path) = with {
+        return quote!(#path::ty(reg));
+    }
     let mut ty = ty.clone();
     SubstituteParams(params).visit_type_mut(&mut ty);
     quote!(<#ty as __tyx::Type>::ty(reg))
@@ -350,17 +364,22 @@ fn describe(params: &[Ident], ty: &Type) -> TokenStream {
 
 fn describe_field(params: &[Ident], field: &FieldInfo) -> TokenStream {
     let name = &field.name;
-    let ty = describe(params, field.wire_ty());
+    let ty = describe(params, field.wire_ty(), field.attrs.with.as_ref());
     let optional = field.optional_inner.is_some();
     let default = field.attrs.default;
 
-    quote!(__tyx::ir::Field { name: #name.to_owned(), ty: #ty, optional: #optional, default: #default })
+    quote!(__tyx::ir::Field {
+        name: __tyx::__private::ToOwned::to_owned(#name),
+        ty: #ty,
+        optional: #optional,
+        default: #default,
+    })
 }
 
 fn describe_fields(params: &[Ident], set: &FieldSet) -> TokenStream {
     let fields = set.wired().map(|field| describe_field(params, field));
     let style = if set.is_named { quote!(Named) } else { quote!(Tuple) };
-    quote!(__tyx::ir::Fields::#style(::std::vec![#(#fields),*]))
+    quote!(__tyx::ir::Fields::#style(__tyx::__private::vec![#(#fields),*]))
 }
 
 fn describe_variant(params: &[Ident], attrs: &ContainerAttrs, variant: &VariantInfo) -> TokenStream {
@@ -368,8 +387,8 @@ fn describe_variant(params: &[Ident], attrs: &ContainerAttrs, variant: &VariantI
     let name = if attrs.is_screaming_snake_case { screaming_snake_case(&name) } else { name };
     let payload = match &variant.kind {
         VariantKind::Unit => quote!(__tyx::ir::Payload::Unit),
-        VariantKind::Newtype(ty) => {
-            let ty = describe(params, ty);
+        VariantKind::Newtype(inner) => {
+            let ty = describe(params, &inner.ty, inner.with.as_ref());
             quote!(__tyx::ir::Payload::Newtype { ty: #ty })
         }
         VariantKind::Fields(set) => {
@@ -379,7 +398,11 @@ fn describe_variant(params: &[Ident], attrs: &ContainerAttrs, variant: &VariantI
     };
     let index = quote_option(variant.pinned);
 
-    quote!(__tyx::ir::Variant { name: #name.to_owned(), index: #index, payload: #payload })
+    quote!(__tyx::ir::Variant {
+        name: __tyx::__private::ToOwned::to_owned(#name),
+        index: #index,
+        payload: #payload,
+    })
 }
 
 fn expand_type(input: &DeriveInput, attrs: &ContainerAttrs, name: &str, body: &Body) -> TokenStream {
@@ -388,8 +411,8 @@ fn expand_type(input: &DeriveInput, attrs: &ContainerAttrs, name: &str, body: &B
     let generics = with_bound(&input.generics, &quote!(__tyx::Type));
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let shape = match body {
-        Body::Newtype(ty) => {
-            let ty = describe(&params, ty);
+        Body::Newtype(inner) => {
+            let ty = describe(&params, &inner.ty, inner.with.as_ref());
             quote!(__tyx::ir::Shape::Newtype { ty: #ty })
         }
         Body::Struct(set) => {
@@ -398,9 +421,17 @@ fn expand_type(input: &DeriveInput, attrs: &ContainerAttrs, name: &str, body: &B
         }
         Body::Enum(variants) => {
             let entries = variants.iter().map(|variant| describe_variant(&params, attrs, variant));
-            let tag = quote_option(attrs.tag.as_ref().map(|tag| quote!(#tag.to_owned())));
+            let owned_tag = attrs
+                .tag
+                .as_ref()
+                .map(|tag| quote!(__tyx::__private::ToOwned::to_owned(#tag)));
+            let tag = quote_option(owned_tag);
             let other = quote_option(variants.iter().position(|variant| variant.is_other));
-            quote!(__tyx::ir::Shape::Enum { variants: ::std::vec![#(#entries),*], tag: #tag, other: #other })
+            quote!(__tyx::ir::Shape::Enum {
+                variants: __tyx::__private::vec![#(#entries),*],
+                tag: #tag,
+                other: #other,
+            })
         }
     };
     let param_names = params.iter().map(Ident::to_string);
@@ -408,10 +439,24 @@ fn expand_type(input: &DeriveInput, attrs: &ContainerAttrs, name: &str, body: &B
     quote! {
         impl #impl_generics __tyx::Type for #ident #ty_generics #where_clause {
             fn ty(reg: &mut __tyx::Registry) -> __tyx::ir::Ty {
-                let args = ::std::vec![#(#args),*];
-                reg.define(#name, ::std::module_path!(), &[#(#param_names),*], args, |reg| #shape)
+                let args = __tyx::__private::vec![#(#args),*];
+                reg.define(#name, ::core::module_path!(), &[#(#param_names),*], args, |reg| #shape)
             }
         }
+    }
+}
+
+fn encode_value(value: TokenStream, with: Option<&syn::Path>) -> TokenStream {
+    match with {
+        Some(path) => quote!(#path::encode(#value, w)),
+        None => quote!(__tyx::Encode::encode(#value, w)),
+    }
+}
+
+fn decode_value(reader: TokenStream, with: Option<&syn::Path>) -> TokenStream {
+    match with {
+        Some(path) => quote!(#path::decode(#reader)?),
+        None => quote!(__tyx::Decode::decode(#reader)?),
     }
 }
 
@@ -437,14 +482,19 @@ fn encode_fields(set: &FieldSet) -> TokenStream {
         bits.push(quote!(| #binding.mask));
         quote!(w.bytes(&#binding.bytes);)
     });
+
     let writes = set.wired().map(|field| {
         let binding = &field.binding;
+        let with = field.attrs.with.as_ref();
         if field.optional_inner.is_some() {
-            quote!(if let ::std::option::Option::Some(value) = #binding { __tyx::Encode::encode(value, w); })
+            let call = encode_value(quote!(value), with);
+            quote!(if let ::core::option::Option::Some(value) = #binding { #call; })
         } else {
-            quote!(__tyx::Encode::encode(#binding, w);)
+            let call = encode_value(quote!(#binding), with);
+            quote!(#call;)
         }
     });
+
     quote! {
         let frame = w.begin(0u64 #(#bits)*);
         #(#writes)*
@@ -459,14 +509,17 @@ fn encode_arm(variant: &VariantInfo) -> TokenStream {
     match &variant.kind {
         _ if variant.holds_index() => quote!(Self::#variant_ident(index) => w.tag(u32::from(*index), false),),
         VariantKind::Unit => quote!(Self::#variant_ident => w.tag(#index, false),),
-        VariantKind::Newtype(_) => quote! {
-            Self::#variant_ident(value) => {
-                w.tag(#index, true);
-                let frame = w.begin(0);
-                __tyx::Encode::encode(value, w);
-                w.end(frame);
+        VariantKind::Newtype(inner) => {
+            let call = encode_value(quote!(value), inner.with.as_ref());
+            quote! {
+                Self::#variant_ident(value) => {
+                    w.tag(#index, true);
+                    let frame = w.begin(0);
+                    #call;
+                    w.end(frame);
+                }
             }
-        },
+        }
         VariantKind::Fields(set) => {
             let pattern = destructure(&quote!(Self::#variant_ident), set);
             let fields = encode_fields(set);
@@ -480,7 +533,10 @@ fn expand_encode(input: &DeriveInput, body: &Body) -> TokenStream {
     let generics = with_bound(&input.generics, &quote!(__tyx::Encode));
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let encode = match body {
-        Body::Newtype(_) => quote!(__tyx::Encode::encode(&self.0, w);),
+        Body::Newtype(inner) => {
+            let call = encode_value(quote!(&self.0), inner.with.as_ref());
+            quote!(#call;)
+        }
         Body::Struct(set) => {
             let pattern = destructure(&quote!(Self), set);
             let fields = encode_fields(set);
@@ -511,43 +567,51 @@ fn decode_field(set: &FieldSet, field: &FieldInfo, known_optional: u32) -> Token
         return quote!(<#ty>::rest(r, mask, #known_optional)?);
     }
     if field.attrs.skip {
-        return quote!(::std::default::Default::default());
+        return quote!(::core::default::Default::default());
     }
 
+    let call = decode_value(quote!(r), field.attrs.with.as_ref());
     let bit = set.optional_bits().find(|(_, optional)| optional.member == field.member).map(|(bit, _)| bit);
     if let Some(bit) = bit {
         return quote! {
             if mask & (1u64 << #bit) != 0 {
-                ::std::option::Option::Some(__tyx::Decode::decode(r)?)
+                ::core::option::Option::Some(#call)
             } else {
-                ::std::option::Option::None
+                ::core::option::Option::None
             }
         };
     }
     if field.attrs.default {
-        return quote!(if r.is_empty() { ::std::default::Default::default() } else { __tyx::Decode::decode(r)? });
+        return quote!(if r.is_empty() { ::core::default::Default::default() } else { #call });
     }
-    quote!(__tyx::Decode::decode(r)?)
+    call
 }
 
 fn decode_arm(name: &str, variant: &VariantInfo) -> TokenStream {
     let variant_ident = &variant.ident;
     let index = variant.index;
     let missing_payload = quote! {
-        (#index, false) => ::std::result::Result::Err(__tyx::Error::MissingPayload { ty: #name, index: #index }),
+        (#index, false) => ::core::result::Result::Err(
+            __tyx::Error::MissingPayload { ty: #name, index: #index }
+        ),
     };
     match &variant.kind {
         VariantKind::Unit => quote! {
-            (#index, false) => ::std::result::Result::Ok(Self::#variant_ident),
-            (#index, true) => ::std::result::Result::Err(__tyx::Error::UnexpectedPayload { ty: #name, index: #index }),
+            (#index, false) => ::core::result::Result::Ok(Self::#variant_ident),
+            (#index, true) => ::core::result::Result::Err(
+                __tyx::Error::UnexpectedPayload { ty: #name, index: #index }
+            ),
         },
-        VariantKind::Newtype(_) => quote! {
-            (#index, true) => {
-                let (mut body, _) = r.frame()?;
-                ::std::result::Result::Ok(Self::#variant_ident(__tyx::Decode::decode(&mut body)?))
+        VariantKind::Newtype(inner) => {
+            let call = decode_value(quote!(&mut body), inner.with.as_ref());
+            quote! {
+                (#index, true) => {
+                    let (mut body, _) = r.frame()?;
+                    ::core::result::Result::Ok(Self::#variant_ident(#call))
+                }
+                #missing_payload
             }
-            #missing_payload
-        },
+        }
         VariantKind::Fields(set) => {
             let fields = decode_fields(&quote!(Self::#variant_ident), set);
             quote! {
@@ -560,17 +624,17 @@ fn decode_arm(name: &str, variant: &VariantInfo) -> TokenStream {
 
 fn decode_fallback(name: &str, variants: &[VariantInfo]) -> TokenStream {
     let Some(other) = variants.iter().find(|variant| variant.is_other) else {
-        return quote!(::std::result::Result::Err(__tyx::Error::UnknownVariant { ty: #name, index }));
+        return quote!(::core::result::Result::Err(__tyx::Error::UnknownVariant { ty: #name, index }));
     };
     let variant_ident = &other.ident;
     if other.holds_index() {
         quote! {
-            ::std::convert::TryFrom::try_from(index)
+            ::core::convert::TryFrom::try_from(index)
                 .map(Self::#variant_ident)
                 .map_err(|_| __tyx::Error::UnknownVariant { ty: #name, index })
         }
     } else {
-        quote!(::std::result::Result::Ok(Self::#variant_ident))
+        quote!(::core::result::Result::Ok(Self::#variant_ident))
     }
 }
 
@@ -602,7 +666,7 @@ fn decode_fields(path: &TokenStream, set: &FieldSet) -> TokenStream {
     quote! {
         let (mut body, #mask) = r.frame()?;
         let r = &mut body;
-        ::std::result::Result::Ok(#path { #(#inits),* })
+        ::core::result::Result::Ok(#path { #(#inits),* })
     }
 }
 
@@ -616,14 +680,16 @@ fn expand_decode(input: &DeriveInput, name: &str, body: &Body) -> TokenStream {
         where_clause.predicates.push(parse_quote!('de: #lifetime));
     }
     let decoded_types: Vec<&Type> = match body {
-        Body::Newtype(ty) => vec![ty],
-        Body::Struct(set) => set.wired().map(FieldInfo::wire_ty).collect(),
+        Body::Newtype(inner) => inner.with.is_none().then_some(&inner.ty).into_iter().collect(),
+        Body::Struct(set) => decoded_field_types(set),
         Body::Enum(variants) => variants
             .iter()
             .flat_map(|variant| match &variant.kind {
                 VariantKind::Unit => Vec::new(),
-                VariantKind::Newtype(ty) => vec![&**ty],
-                VariantKind::Fields(set) => set.wired().map(FieldInfo::wire_ty).collect(),
+                VariantKind::Newtype(inner) => {
+                    inner.with.is_none().then_some(&inner.ty).into_iter().collect()
+                }
+                VariantKind::Fields(set) => decoded_field_types(set),
             })
             .collect(),
     };
@@ -637,7 +703,10 @@ fn expand_decode(input: &DeriveInput, name: &str, body: &Body) -> TokenStream {
     let (impl_generics, _, where_clause) = generics.split_for_impl();
     let (_, ty_generics, _) = input.generics.split_for_impl();
     let decode = match body {
-        Body::Newtype(_) => quote!(::std::result::Result::Ok(Self(__tyx::Decode::decode(r)?))),
+        Body::Newtype(inner) => {
+            let call = decode_value(quote!(r), inner.with.as_ref());
+            quote!(::core::result::Result::Ok(Self(#call)))
+        }
         Body::Struct(set) => decode_fields(&quote!(Self), set),
         Body::Enum(variants) => decode_enum(name, variants),
     };
@@ -645,11 +714,18 @@ fn expand_decode(input: &DeriveInput, name: &str, body: &Body) -> TokenStream {
         #[allow(private_bounds)]
         impl #impl_generics __tyx::Decode<'de> for #ident #ty_generics #where_clause {
             #[inline]
-            fn decode(r: &mut __tyx::Reader<'de>) -> ::std::result::Result<Self, __tyx::Error> {
+            fn decode(r: &mut __tyx::Reader<'de>) -> ::core::result::Result<Self, __tyx::Error> {
                 #decode
             }
         }
     }
+}
+
+fn decoded_field_types(set: &FieldSet) -> Vec<&Type> {
+    set.wired()
+        .filter(|field| field.attrs.with.is_none())
+        .map(FieldInfo::wire_ty)
+        .collect()
 }
 
 fn mentions_static(ty: &Type) -> bool {
