@@ -71,14 +71,16 @@ impl<T: Dataset> Visit<T> for RowBench<'_, T> {
 }
 
 const PRESIZED_CHUNK: usize = 1024;
+const PRESIZED_BUDGET: usize = 16 * 1024 * 1024;
 
 fn presized(item_len: usize, mut encode: impl FnMut(&mut Writer)) -> Op {
-    let capacity = PRESIZED_CHUNK * (item_len + 16);
-    let mut w = Writer::with_capacity(capacity);
+    let slot = item_len + 16;
+    let chunk = (PRESIZED_BUDGET / slot).clamp(1, PRESIZED_CHUNK);
+    let mut w = Writer::with_capacity(chunk * slot);
     let mut count = 0;
     op(|| {
-        if count == PRESIZED_CHUNK {
-            w = Writer::with_capacity(capacity);
+        if count == chunk {
+            w.clear();
             count = 0;
         }
         encode(black_box(&mut w));
@@ -376,8 +378,7 @@ pub fn batch(posts: &Vec<Post>) {
     formats::for_each(&mut bench);
     let mut sizes = RowSizes { posts, sums: Vec::new() };
     formats::for_each(&mut sizes);
-    let tyx_rows = posts.iter().map(|p| tyx::to_vec(p).len()).sum::<usize>();
-    let tyx_presized = presized(tyx_rows, |w| posts.encode(w));
+    let tyx_presized = presized(bench.lines[0].size, |w| posts.encode(w));
 
     println!("\n## Batch: `Vec<Post>` × {} (varied lengths, ~50% `cover`, 0–8 tags)\n", posts.len());
     println!(

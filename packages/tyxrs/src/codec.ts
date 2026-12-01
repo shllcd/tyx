@@ -4,6 +4,7 @@ import { Reader, TyxError, Writer } from "./wire.js";
 const I64_MIN = -0x8000_0000_0000_0000n;
 const I64_MAX = 0x7fff_ffff_ffff_ffffn;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
+const MAX_OPTIONAL_FIELDS = 64;
 const MAX_NUMBER_MASK_BITS = 52;
 const MAX_REUSED_WRITER_CAPACITY = 0x1_0000;
 const JSON_MAX_DEPTH = 128;
@@ -44,10 +45,10 @@ export class Codec<Types extends object = Record<string, unknown>> {
   encode(ty: Ty, value: unknown): Uint8Array;
   encode(ty: Ty | string, value: unknown): Uint8Array {
     const encode = this.encoderFor(ty);
-    const w = this.spareWriter ?? new Writer();
+    const reused = this.spareWriter;
     this.spareWriter = undefined;
+    const w = reused !== undefined ? (reused.clear(), reused) : new Writer();
     try {
-      w.clear();
       encode(w, value);
       return w.intoBytes();
     } finally {
@@ -119,8 +120,10 @@ function substitute(ty: Ty, env: readonly Ty[]): Ty {
       return env[ty.index] ?? ty;
     case "option":
       return { kind: "option", of: substitute(ty.of, env) };
-    case "seq":
-      return { kind: "seq", of: substitute(ty.of, env) };
+    case "seq": {
+      const of = substitute(ty.of, env);
+      return of.kind === "u8" ? { kind: "bytes" } : { kind: "seq", of };
+    }
     case "set":
       return { kind: "set", of: substitute(ty.of, env) };
     case "array":
@@ -136,8 +139,32 @@ function substitute(ty: Ty, env: readonly Ty[]): Ty {
   }
 }
 
-function zeroValue(ty: Ty): () => unknown {
+function tyKey(ty: Ty): string {
   switch (ty.kind) {
+    case "option":
+    case "seq":
+    case "set":
+      return `${ty.kind}<${tyKey(ty.of)}>`;
+    case "array":
+      return `[${tyKey(ty.of)};${ty.len}]`;
+    case "map":
+      return `map<${tyKey(ty.key)},${tyKey(ty.value)}>`;
+    case "tuple":
+      return `(${ty.of.map(tyKey).join(",")})`;
+    case "named":
+      return ty.args?.length ? `${ty.name}<${ty.args.map(tyKey).join(",")}>` : ty.name;
+    case "param":
+      return `$${ty.index}`;
+    default:
+      return ty.kind;
+  }
+}
+
+function zeroValue(ty: Ty): (() => unknown) | undefined {
+  switch (ty.kind) {
+    case "unit":
+    case "option":
+      return () => null;
     case "bool":
       return () => false;
     case "u8":
@@ -156,13 +183,24 @@ function zeroValue(ty: Ty): () => unknown {
     case "bytes":
       return () => "";
     case "seq":
+      return ty.of.kind === "u8" ? () => "" : () => [];
     case "set":
       return () => [];
     case "map":
       return ty.key.kind === "str" ? () => Object.create(null) : () => [];
     default:
-      return () => null;
+      return undefined;
   }
+}
+
+function fieldSegment(field: Field, index: number): string {
+  return field.name ? `.${field.name}` : `[${index}]`;
+}
+
+function readBoolByte(r: Reader): boolean {
+  const byte = r.byte();
+  if (byte > 1) throw new TyxError(`invalid bool byte 0x${byte.toString(16).padStart(2, "0")}`);
+  return byte === 1;
 }
 
 function within(error: unknown, segment: string): unknown {
@@ -236,7 +274,6 @@ for (let digit = 0; digit < 16; digit++) {
   HEX_VALUES[digit.toString(16).toUpperCase().charCodeAt(0)] = digit;
 }
 const HYPHEN = 0x2d;
-const uuidScratch = new Uint8Array(16);
 
 function hexValue(code: number): number {
   return code < 0x80 ? HEX_VALUES[code]! : -1;
@@ -262,19 +299,23 @@ function formatHex(bytes: Uint8Array): string {
 
 function parseUuid(value: unknown): Uint8Array {
   if (typeof value !== "string" || value.length !== 36) throw new TyxError("expected a hyphenated uuid");
-  const bytes = uuidScratch;
+  if (
+    value.charCodeAt(8) !== HYPHEN ||
+    value.charCodeAt(13) !== HYPHEN ||
+    value.charCodeAt(18) !== HYPHEN ||
+    value.charCodeAt(23) !== HYPHEN
+  ) {
+    throw new TyxError("expected a hyphenated uuid");
+  }
+  const bytes = new Uint8Array(16);
   let nibble = 0;
-  let isHex = true;
   for (let index = 0; index < 36; index++) {
-    const code = value.charCodeAt(index);
-    if (code === HYPHEN) continue;
-    const digit = hexValue(code);
-    if (digit < 0) isHex = false;
-    if (nibble < 32) bytes[nibble >> 1] = (nibble & 1) === 0 ? digit << 4 : bytes[nibble >> 1]! | digit;
+    if (index === 8 || index === 13 || index === 18 || index === 23) continue;
+    const digit = hexValue(value.charCodeAt(index));
+    if (digit < 0) throw new TyxError("expected a hyphenated uuid");
+    bytes[nibble >> 1] = (nibble & 1) === 0 ? digit << 4 : bytes[nibble >> 1]! | digit;
     nibble++;
   }
-  if (nibble !== 32) throw new TyxError("expected a hyphenated uuid");
-  if (!isHex) throw new TyxError("expected a hex string");
   return bytes;
 }
 
@@ -287,10 +328,38 @@ function formatUuid(bytes: Uint8Array): string {
   return text;
 }
 
-const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const RFC3339 = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28;
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+}
 
 function parseTimestamp(value: unknown): number {
-  if (typeof value !== "string" || !RFC3339.test(value)) throw new TyxError("expected an RFC 3339 timestamp");
+  if (typeof value !== "string") throw new TyxError("expected an RFC 3339 timestamp");
+  const match = RFC3339.exec(value);
+  if (match === null) throw new TyxError("expected an RFC 3339 timestamp");
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const offsetHour = match[8] === undefined ? 0 : Number(match[8]);
+  const offsetMinute = match[9] === undefined ? 0 : Number(match[9]);
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > daysInMonth(year, month) ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    offsetHour > 23 ||
+    offsetMinute > 59
+  ) {
+    throw new TyxError("expected an RFC 3339 timestamp");
+  }
   const millis = Date.parse(value);
   if (Number.isNaN(millis)) throw new TyxError("expected an RFC 3339 timestamp");
   return millis;
@@ -375,8 +444,39 @@ class Compiler {
     return def;
   }
 
+  private resolve(ty: Ty): Ty {
+    const MAX_RESOLVE_DEPTH = 64;
+    let current = ty;
+    const seen = new Set<string>();
+    for (let step = 0; step < MAX_RESOLVE_DEPTH; step++) {
+      if (current.kind === "seq" && current.of.kind === "u8") return { kind: "bytes" };
+      if (current.kind === "named") {
+        const key = tyKey(current);
+        if (seen.has(key)) return current;
+        seen.add(key);
+        const def = this.types.get(current.name);
+        if (def?.kind === "newtype") {
+          current = substitute(def.ty, current.args ?? []);
+          continue;
+        }
+      }
+      return current;
+    }
+    return current;
+  }
+
+  private isUnitPayload(ty: Ty, env: readonly Ty[]): boolean {
+    const resolved = this.resolve(substitute(ty, env));
+    if (resolved.kind === "unit") return true;
+    if (resolved.kind === "named") {
+      const def = this.types.get(resolved.name);
+      return def?.kind === "struct" && def.fields.style === "tuple" && def.fields.fields.length === 0;
+    }
+    return false;
+  }
+
   namedEncoder(name: string, args: readonly Ty[]): Encode {
-    const key = args.length === 0 ? name : `${name}${JSON.stringify(args)}`;
+    const key = args.length === 0 ? name : `${name}<${args.map(tyKey).join(",")}>`;
     let encode = this.namedEncoders.get(key);
     if (encode === undefined) {
       let compiled: Encode | undefined;
@@ -387,7 +487,7 @@ class Compiler {
   }
 
   namedDecoder(name: string, args: readonly Ty[]): Decode {
-    const key = args.length === 0 ? name : `${name}${JSON.stringify(args)}`;
+    const key = args.length === 0 ? name : `${name}<${args.map(tyKey).join(",")}>`;
     let decode = this.namedDecoders.get(key);
     if (decode === undefined) {
       let compiled: Decode | undefined;
@@ -424,7 +524,9 @@ class Compiler {
   encoder(ty: Ty, env: readonly Ty[]): Encode {
     switch (ty.kind) {
       case "unit":
-        return () => {};
+        return (_, value) => {
+          if (value !== null && value !== undefined) throw new TyxError("expected null");
+        };
       case "bool":
         return (w, value) => {
           if (typeof value !== "boolean") throw new TyxError("expected a boolean");
@@ -453,7 +555,13 @@ class Compiler {
           else w.zigzag(bigint(value, I64_MIN, I64_MAX));
         };
       case "f32":
-        return (w, value) => w.f32(float(value));
+        return (w, value) => {
+          const number = float(value);
+          if (Number.isFinite(number) && !Number.isFinite(Math.fround(number))) {
+            throw new TyxError(`${number} does not fit in an f32`);
+          }
+          w.f32(number);
+        };
       case "f64":
         return (w, value) => w.f64(float(value));
       case "str":
@@ -479,6 +587,9 @@ class Compiler {
       }
       case "seq":
       case "set": {
+        if (ty.kind === "seq" && substitute(ty.of, env).kind === "u8") {
+          return (w, value) => w.lenPrefixed(parseHex(value));
+        }
         const item = this.encoder(ty.of, env);
         return (w, value) => {
           if (!Array.isArray(value)) throw new TyxError("expected an array");
@@ -531,7 +642,7 @@ class Compiler {
         const names = Object.keys(map);
         w.uvarint(names.length);
         for (const name of names) {
-          w.str(name);
+          w.str(string(name));
           try {
             encodeValue(w, map[name]);
           } catch (error) {
@@ -555,39 +666,142 @@ class Compiler {
     };
   }
 
+  private validateOther(def: EnumDef): Variant | undefined {
+    if (def.other === undefined) return undefined;
+    const fallback = def.variants[def.other];
+    const isUnit = fallback?.payload === "unit";
+    const holdsIndex = fallback !== undefined && maxHeldIndex(fallback) !== undefined;
+    if (fallback === undefined || (!isUnit && !holdsIndex) || (def.tag !== undefined && holdsIndex)) {
+      throw new TyxError(`the \`other\` variant of \`${def.name}\` must be a unit or hold a u8, u16 or u32`);
+    }
+    return fallback;
+  }
+
   private enumEncoder(def: EnumDef, args: readonly Ty[]): Encode {
+    this.validateOther(def);
+    if (def.tag !== undefined) return this.taggedEnumEncoder(def, def.tag, args);
     type Write = (w: Writer, hasPayload: boolean, payload: unknown) => void;
-    const otherName = def.other === undefined ? undefined : def.variants[def.other]?.name;
     const writers = new Map<string, Write>();
     const indexed = [...variantIndexes(def.variants)];
-    const knownIndexes = new Set(indexed.filter(([, variant]) => variant.name !== otherName).map(([index]) => index));
-    for (const [index, variant] of indexed) {
-      if (writers.has(variant.name)) continue;
-      const heldIndexMax = otherName === variant.name ? maxHeldIndex(variant) : undefined;
+    const knownIndexes = new Set(
+      indexed.filter((_, pos) => pos !== def.other).map(([index]) => index),
+    );
+
+    indexed.forEach(([index, variant], pos) => {
+      if (writers.has(variant.name)) return;
+      const heldIndexMax = pos === def.other ? maxHeldIndex(variant) : undefined;
       writers.set(variant.name, this.variantWriter(index, variant, heldIndexMax, knownIndexes, args));
-    }
+    });
+
     return (w, value) => {
       let variantName: string;
       let hasPayload: boolean;
       let payload: unknown;
+
       if (typeof value === "string") {
         variantName = value;
         hasPayload = false;
       } else {
         const key = isRecord(value) ? soleKey(value) : undefined;
-        if (key === undefined) throw new TyxError(`expected a \`${def.name}\` variant name or {"Variant": payload}`);
+        if (key === undefined) {
+          throw new TyxError(`expected a \`${def.name}\` variant name or {"Variant": payload}`);
+        }
         variantName = key;
         hasPayload = true;
         payload = (value as Record<string, unknown>)[key];
       }
+
       const write = writers.get(variantName);
-      if (write === undefined) throw new TyxError(`\`${variantName}\` is not a variant of \`${def.name}\``);
+      if (write === undefined) {
+        throw new TyxError(`\`${variantName}\` is not a variant of \`${def.name}\``);
+      }
       try {
         write(w, hasPayload, payload);
       } catch (error) {
         throw within(error, `.${variantName}`);
       }
     };
+  }
+
+  private taggedEnumEncoder(def: EnumDef, tagField: string, args: readonly Ty[]): Encode {
+    type Write = (w: Writer, rest: Record<string, unknown>, hasRest: boolean) => void;
+    const writers = new Map<string, Write>();
+    for (const [index, variant] of variantIndexes(def.variants)) {
+      if (writers.has(variant.name)) continue;
+      writers.set(variant.name, this.taggedVariantWriter(index, variant, args));
+    }
+
+    return (w, value) => {
+      if (!isRecord(value)) {
+        throw new TyxError(`expected an object with \`${tagField}\` for \`${def.name}\``);
+      }
+      const variantName = hasOwn.call(value, tagField) ? value[tagField] : undefined;
+      if (typeof variantName !== "string") {
+        throw new TyxError(`missing string \`${tagField}\` for \`${def.name}\``);
+      }
+      const write = writers.get(variantName);
+      if (write === undefined) {
+        throw new TyxError(`\`${variantName}\` is not a variant of \`${def.name}\``);
+      }
+      const rest: Record<string, unknown> = Object.create(null);
+      let hasRest = false;
+      for (const key in value) {
+        if (hasOwn.call(value, key) && key !== tagField) {
+          rest[key] = value[key];
+          hasRest = true;
+        }
+      }
+      try {
+        write(w, rest, hasRest);
+      } catch (error) {
+        throw within(error, `.${variantName}`);
+      }
+    };
+  }
+
+  private taggedVariantWriter(
+    index: number,
+    variant: Variant,
+    args: readonly Ty[],
+  ): (w: Writer, rest: Record<string, unknown>, hasRest: boolean) => void {
+    switch (variant.payload) {
+      case "unit":
+        return (w, _, hasRest) => {
+          if (hasRest) throw new TyxError("unit variant takes no payload");
+          w.tag(index, false);
+        };
+      case "newtype": {
+        const inner = this.encoder(variant.ty, args);
+        if (this.isUnitPayload(variant.ty, args)) {
+          const empty = this.resolve(substitute(variant.ty, args)).kind === "unit" ? null : [];
+          return (w, _, hasRest) => {
+            if (hasRest) throw new TyxError("unit variant takes no payload");
+            w.tag(index, true);
+            const frame = w.begin(0);
+            inner(w, empty);
+            w.end(frame);
+          };
+        }
+        return (w, rest) => {
+          w.tag(index, true);
+          const frame = w.begin(0);
+          inner(w, rest);
+          w.end(frame);
+        };
+      }
+      case "fields": {
+        if (variant.fields.style === "tuple") {
+          return () => {
+            throw new TyxError("internally tagged enum cannot have a tuple variant");
+          };
+        }
+        const fields = this.fieldsEncoder(variant.fields, args);
+        return (w, rest) => {
+          w.tag(index, true);
+          fields(w, rest);
+        };
+      }
+    }
   }
 
   private variantWriter(
@@ -637,12 +851,13 @@ class Compiler {
     const names = list.map((field) => field.name ?? "");
     const optional = list.map((field) => field.optional === true);
     const optionalCount = optional.filter(Boolean).length;
+    if (optionalCount > MAX_OPTIONAL_FIELDS) {
+      throw new TyxError(`at most ${MAX_OPTIONAL_FIELDS} optional fields are supported`);
+    }
     const isWide = optionalCount > MAX_NUMBER_MASK_BITS;
     const bits = maskBits(list);
     const known = new Set(list.flatMap((field) => (field.name === undefined ? [] : [field.name])));
     const isNamed = fields.style === "named";
-
-    const segment = (index: number) => (list[index]!.name ? `.${list[index]!.name}` : `[${index}]`);
 
     const collect = (value: unknown): readonly unknown[] => {
       if (isNamed) {
@@ -686,7 +901,7 @@ class Compiler {
           try {
             encoders[index]!(w, fieldValue);
           } catch (error) {
-            throw within(error, segment(index));
+            throw within(error, fieldSegment(list[index]!, index));
           }
         } else if (!optional[index]) {
           throw new TyxError(`missing field \`${list[index]!.name ?? ""}\``);
@@ -701,11 +916,7 @@ class Compiler {
       case "unit":
         return () => null;
       case "bool":
-        return (r) => {
-          const byte = r.byte();
-          if (byte > 1) throw new TyxError(`invalid bool byte 0x${byte.toString(16).padStart(2, "0")}`);
-          return byte === 1;
-        };
+        return readBoolByte;
       case "u8":
         return (r) => r.byte();
       case "i8":
@@ -738,18 +949,20 @@ class Compiler {
       case "uuid":
         return (r) => formatUuid(r.take(16));
       case "timestamp":
-        return (r) => formatTimestamp(r.zigzagNumber());
+        return (r) => {
+          const millis = r.zigzagSafe();
+          if (typeof millis !== "number") throw new TyxError("timestamp out of range");
+          return formatTimestamp(millis);
+        };
       case "option": {
         const inner = this.decoder(ty.of, env);
-        return (r) => {
-          const tag = r.byte();
-          if (tag === 0) return null;
-          if (tag === 1) return inner(r);
-          throw new TyxError(`invalid bool byte 0x${tag.toString(16).padStart(2, "0")}`);
-        };
+        return (r) => (readBoolByte(r) ? inner(r) : null);
       }
       case "seq":
       case "set": {
+        if (ty.kind === "seq" && substitute(ty.of, env).kind === "u8") {
+          return (r) => formatHex(r.lenPrefixed());
+        }
         const item = this.decoder(ty.of, env);
         return (r) => readItems(r, item, r.length());
       }
@@ -820,6 +1033,9 @@ class Compiler {
   }
 
   private enumDecoder(def: EnumDef, args: readonly Ty[]): Decode {
+    const fallback = this.validateOther(def);
+    const fallbackMax = fallback !== undefined ? maxHeldIndex(fallback) : undefined;
+    const tagField = def.tag;
     const positions = new Map<number, number>();
     let position = 0;
     for (const [index, variant] of variantIndexes(def.variants)) {
@@ -827,8 +1043,11 @@ class Compiler {
       if (!isOtherWithIndex && !positions.has(index)) positions.set(index, position);
       position++;
     }
-    const readers = def.variants.map((variant) => this.variantReader(variant, args));
-    const fallback = def.other === undefined ? undefined : def.variants[def.other];
+    const readers = def.variants.map((variant) =>
+      tagField !== undefined
+        ? this.taggedVariantReader(tagField, variant, args)
+        : this.variantReader(variant, args),
+    );
     return (r) => {
       const raw = r.tagRaw();
       const index = Math.floor(raw / 2);
@@ -837,8 +1056,13 @@ class Compiler {
       const found = positions.get(index);
       if (found === undefined) {
         if (hasPayload) r.skipFrame();
-        if (fallback !== undefined) return fallback.payload === "unit" ? fallback.name : { [fallback.name]: index };
-        throw new TyxError(`\`${def.name}\` has no variant ${index}`);
+        if (fallback === undefined) throw new TyxError(`\`${def.name}\` has no variant ${index}`);
+        if (tagField !== undefined) return taggedUnit(tagField, fallback.name);
+        if (fallback.payload === "unit") return fallback.name;
+        if (fallbackMax !== undefined && index > fallbackMax) {
+          throw new TyxError(`\`${def.name}\` has no variant ${index}`);
+        }
+        return { [fallback.name]: index };
       }
       try {
         return readers[found]!(r, hasPayload);
@@ -846,6 +1070,40 @@ class Compiler {
         throw within(error, `.${def.variants[found]!.name}`);
       }
     };
+  }
+
+  private taggedVariantReader(
+    tagField: string,
+    variant: Variant,
+    args: readonly Ty[],
+  ): (r: Reader, hasPayload: boolean) => unknown {
+    const name = variant.name;
+    switch (variant.payload) {
+      case "unit":
+        return (_, hasPayload) => {
+          if (hasPayload) throw new TyxError("unexpected payload on a unit variant");
+          return taggedUnit(tagField, name);
+        };
+      case "newtype": {
+        const inner = this.decoder(variant.ty, args);
+        const isUnit = this.isUnitPayload(variant.ty, args);
+        return (r, hasPayload) => {
+          if (!hasPayload) throw new TyxError("missing payload");
+          r.enterFrame();
+          const payload = inner(r);
+          r.leaveFrame();
+          if (isUnit) return taggedUnit(tagField, name);
+          return taggedObject(tagField, name, payload);
+        };
+      }
+      case "fields": {
+        const fields = this.fieldsDecoder(variant.fields, args);
+        return (r, hasPayload) => {
+          if (!hasPayload) throw new TyxError("missing payload");
+          return taggedObject(tagField, name, fields(r));
+        };
+      }
+    }
   }
 
   private variantReader(variant: Variant, args: readonly Ty[]): (r: Reader, hasPayload: boolean) => unknown {
@@ -881,21 +1139,28 @@ class Compiler {
     const count = list.length;
     const decoders = list.map((field) => this.decoder(field.ty, env));
     const names = list.map((field) => field.name ?? "");
-    const zeros = list.map((field) => (field.default ? zeroValue(substitute(field.ty, env)) : undefined));
+    const zeros = list.map((field) => {
+      if (!field.default) return undefined;
+      return zeroValue(this.resolve(substitute(field.ty, env)));
+    });
     const bits = maskBits(list);
+    if (bits.filter((bit) => bit >= 0).length > MAX_OPTIONAL_FIELDS) {
+      throw new TyxError(`at most ${MAX_OPTIONAL_FIELDS} optional fields are supported`);
+    }
     const isNamed = fields.style === "named";
-
-    const segment = (index: number) => (list[index]!.name ? `.${list[index]!.name}` : `[${index}]`);
 
     const read = (r: Reader, mask: number | bigint, index: number): unknown => {
       const bit = bits[index]!;
       if (bit >= 0 && !maskHas(mask, bit)) return undefined;
-      const zero = zeros[index];
-      if (zero !== undefined && r.isEmpty) return zero();
+      if (list[index]!.default && r.isEmpty) {
+        const zero = zeros[index];
+        if (zero === undefined) throw new TyxError(`default field \`${names[index]!}\` has no zero value`);
+        return zero();
+      }
       try {
         return decoders[index]!(r);
       } catch (error) {
-        throw within(error, segment(index));
+        throw within(error, fieldSegment(list[index]!, index));
       }
     };
 
@@ -911,6 +1176,25 @@ class Compiler {
       return decoded;
     };
   }
+}
+
+function taggedUnit(tagField: string, variant: string): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null);
+  out[tagField] = variant;
+  return out;
+}
+
+function taggedObject(tagField: string, variant: string, payload: unknown): Record<string, unknown> {
+  if (!isRecord(payload)) throw new TyxError("internally tagged enum variant must be a unit or object");
+  if (hasOwn.call(payload, tagField)) {
+    throw new TyxError(`variant payload collides with tag field \`${tagField}\``);
+  }
+  const out: Record<string, unknown> = Object.create(null);
+  out[tagField] = variant;
+  for (const key in payload) {
+    if (hasOwn.call(payload, key)) out[key] = payload[key];
+  }
+  return out;
 }
 
 function soleKey(value: Record<string, unknown>): string | undefined {
@@ -966,8 +1250,9 @@ function writeJson(w: Writer, value: unknown, depthLeft: number): void {
         w.byte(JSON_INT);
         w.zigzag(value);
       } else {
+        const uint = bigint(value, 0n, U64_MAX);
         w.byte(JSON_UINT);
-        w.varint(bigint(value, 0n, U64_MAX));
+        w.varint(uint);
       }
       return;
     case "string":
@@ -998,7 +1283,7 @@ function writeJson(w: Writer, value: unknown, depthLeft: number): void {
   }
   const members = value as Record<string, unknown>;
   if (typeof members.toJSON === "function") {
-    writeJson(w, members.toJSON(), depthLeft);
+    writeJson(w, members.toJSON(), depthLeft - 1);
     return;
   }
   const names = Object.keys(members);
@@ -1041,8 +1326,10 @@ function readJson(r: Reader, depthLeft: number): unknown {
       return r.zigzagSafe();
     case JSON_UINT:
       return r.varintSafe();
-    case JSON_FLOAT:
-      return r.f64();
+    case JSON_FLOAT: {
+      const value = r.f64();
+      return Number.isFinite(value) ? value : null;
+    }
     case JSON_STR:
       return r.str();
     case JSON_ARRAY: {

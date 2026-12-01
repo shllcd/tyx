@@ -3,6 +3,18 @@ use core::fmt;
 
 const MAX_VARINT_BYTES: usize = 10;
 
+fn encode_varint_bytes(mut value: u64) -> ([u8; MAX_VARINT_BYTES], usize) {
+    let mut encoded = [0u8; MAX_VARINT_BYTES];
+    let mut len = 0;
+    while value >= 0x80 {
+        encoded[len] = value as u8 | 0x80;
+        value >>= 7;
+        len += 1;
+    }
+    encoded[len] = value as u8;
+    (encoded, len + 1)
+}
+
 #[inline]
 fn pack_varint_groups(groups: u64) -> u64 {
     let pairs = (groups & 0x7f00_7f00_7f00_7f00) >> 1 | groups & 0x007f_007f_007f_007f;
@@ -121,12 +133,9 @@ impl Writer {
     }
 
     #[cold]
-    fn varint_wide(&mut self, mut value: u64) {
-        while value >= 0x80 {
-            self.buf.push(value as u8 | 0x80);
-            value >>= 7;
-        }
-        self.buf.push(value as u8);
+    fn varint_wide(&mut self, value: u64) {
+        let (encoded, len) = encode_varint_bytes(value);
+        self.buf.extend_from_slice(&encoded[..len]);
     }
 
     #[inline]
@@ -167,19 +176,13 @@ impl Writer {
     }
 
     #[cold]
-    fn widen_header(&mut self, start: usize, mut header: u64) {
-        let mut encoded = [0u8; MAX_VARINT_BYTES];
-        let mut width = 0;
-        while header >= 0x80 {
-            encoded[width] = header as u8 | 0x80;
-            header >>= 7;
-            width += 1;
-        }
-        encoded[width] = header as u8;
+    fn widen_header(&mut self, start: usize, header: u64) {
+        let (encoded, len) = encode_varint_bytes(header);
+        let extra = len - 1;
         let body = start + 1..self.buf.len();
-        self.buf.resize(self.buf.len() + width, 0);
-        self.buf.copy_within(body, start + 1 + width);
-        self.buf[start..=start + width].copy_from_slice(&encoded[..=width]);
+        self.buf.resize(self.buf.len() + extra, 0);
+        self.buf.copy_within(body, start + len);
+        self.buf[start..start + len].copy_from_slice(&encoded[..len]);
     }
 }
 

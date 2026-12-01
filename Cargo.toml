@@ -13,14 +13,13 @@ repository = "https://github.com/shllcd/tyx"
 blake3 = { version = "1", default-features = false }
 bytes = { version = "1", default-features = false }
 inventory = "0.3"
-tyx = { path = "crates/tyx", version = "0.2.0" }
 tyx-derive = { path = "crates/tyx_derive", version = "0.2.0" }
 tyx-ir = { path = "crates/tyx_ir", version = "0.2.0" }
 proc-macro2 = "1"
 quote = "1"
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
-syn = { version = "2", features = ["full", "visit", "visit-mut"] }
+syn = { version = "2", features = ["visit", "visit-mut"] }
 time = { version = "0.3", default-features = false }
 uuid = { version = "1", default-features = false }
 

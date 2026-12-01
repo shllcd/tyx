@@ -105,7 +105,7 @@ pub struct Export(pub fn(&mut Registry) -> Ty);
 #[cfg(feature = "export")]
 inventory::collect!(Export);
 
-/// Collects every non-generic `#[derive(Type)]` linked into the current binary.
+/// Collects every `#[derive(Type)]` exported by the current binary.
 #[cfg(feature = "export")]
 pub fn schema() -> Result<Schema, Error> {
     let mut reg = Registry::new();

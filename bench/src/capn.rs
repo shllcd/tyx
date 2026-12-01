@@ -64,7 +64,7 @@ fn build_post(p: &model::Post, mut b: post::Builder) {
     }
 }
 
-pub fn read_post(p: post::Reader) -> capnp::Result<model::Post> {
+fn read_post(p: post::Reader) -> capnp::Result<model::Post> {
     Ok(model::Post {
         id: Uuid::from_u64_pair(p.get_id_hi(), p.get_id_lo()),
         author: Uuid::from_u64_pair(p.get_author_hi(), p.get_author_lo()),

@@ -2,6 +2,9 @@ const MAX_VARINT_BYTES = 10;
 const ASCII_ENCODE_FAST_PATH_MAX = 64;
 const ASCII_DECODE_FAST_PATH_MAX = 16;
 const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+const ZIGZAG_NUMBER_LIMIT = 0x8_0000_0000_0000;
+const MAX_TAG_RAW = 0x2_0000_0000;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -88,8 +91,8 @@ export class Writer {
       this.uvarint(value);
       return;
     }
-    if (value < 0n || value > 0xffff_ffff_ffff_ffffn) throw new TyxError(`varint out of range: ${value}`);
-    if (value <= BigInt(Number.MAX_SAFE_INTEGER)) {
+    if (value < 0n || value > U64_MAX) throw new TyxError(`varint out of range: ${value}`);
+    if (value <= MAX_SAFE_INTEGER) {
       this.uvarint(Number(value));
       return;
     }
@@ -112,7 +115,7 @@ export class Writer {
 
   /** Zigzag-encodes an integer `value`; magnitudes of 2^51 and above take the `bigint` path. */
   zigzagNumber(value: number): void {
-    if (value >= -0x8_0000_0000_0000 && value < 0x8_0000_0000_0000) {
+    if (value >= -ZIGZAG_NUMBER_LIMIT && value < ZIGZAG_NUMBER_LIMIT) {
       this.uvarint(value >= 0 ? value * 2 : -value * 2 - 1);
       return;
     }
@@ -347,16 +350,14 @@ export class Reader {
   /** Reads an enum tag as `index * 2 + hasPayload`. */
   tagRaw(): number {
     const raw = this.varintNumber();
-    if (raw >= 0x2_0000_0000) throw new TyxError("varint does not fit its type");
+    if (raw >= MAX_TAG_RAW) throw new TyxError("varint does not fit its type");
     return raw;
   }
 
   frame(): [body: Reader, mask: bigint] {
-    const header = this.varintNumber();
-    const len = Math.floor(header / 2);
-    if (len > this.remaining) throw new TyxError("unexpected end of input");
+    const [len, hasMask] = this.readFrameHeader();
     const body = new Reader(this.take(len));
-    const mask = header % 2 === 1 ? body.varint() : 0n;
+    const mask = hasMask ? body.varint() : 0n;
     return [body, mask];
   }
 
@@ -365,12 +366,10 @@ export class Reader {
    * Reads stop at the frame's end until `leaveFrame` jumps past it.
    */
   enterFrame(): number | bigint {
-    const header = this.varintNumber();
-    const len = Math.floor(header / 2);
-    if (len > this.remaining) throw new TyxError("unexpected end of input");
+    const [len, hasMask] = this.readFrameHeader();
     this.outerEnds.push(this.end);
     this.end = this.pos + len;
-    if (header % 2 === 0) return 0;
+    if (!hasMask) return 0;
     const start = this.pos;
     const mask = this.varintNumber();
     if (mask <= Number.MAX_SAFE_INTEGER) return mask;
@@ -379,15 +378,22 @@ export class Reader {
   }
 
   leaveFrame(): void {
+    const outer = this.outerEnds.pop();
+    if (outer === undefined) throw new TyxError("not inside a frame");
     this.pos = this.end;
-    this.end = this.outerEnds.pop()!;
+    this.end = outer;
   }
 
   skipFrame(): void {
+    const [len] = this.readFrameHeader();
+    this.pos += len;
+  }
+
+  private readFrameHeader(): [len: number, hasMask: boolean] {
     const header = this.varintNumber();
     const len = Math.floor(header / 2);
     if (len > this.remaining) throw new TyxError("unexpected end of input");
-    this.pos += len;
+    return [len, header % 2 === 1];
   }
 
   private dataView(): DataView {

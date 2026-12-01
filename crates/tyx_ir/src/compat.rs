@@ -26,10 +26,20 @@ impl fmt::Display for Break {
 #[must_use]
 pub fn compat(old: &Schema, new: &Schema) -> Vec<Break> {
     let mut diff = Compat::new(old, new);
-    for def in old.types.iter().filter(|def| new.def(&def.name).is_some()) {
-        let args = (0..def.params.len()).map(|index| Ty::Param { index }).collect();
-        let ty = Ty::Named { name: def.name.clone(), args };
-        diff.ty(&def.name, &ty, &ty);
+    for old_def in &old.types {
+        let Some(new_def) = new.def(&old_def.name) else { continue };
+        if old_def.params.len() != new_def.params.len() {
+            let msg = format!(
+                "type parameter count changed from {} to {}",
+                old_def.params.len(),
+                new_def.params.len(),
+            );
+            diff.fail(&old_def.name, msg);
+            continue;
+        }
+        let args = (0..old_def.params.len()).map(|index| Ty::Param { index }).collect();
+        let ty = Ty::Named { name: old_def.name.clone(), args };
+        diff.ty(&old_def.name, &ty, &ty);
     }
     diff.into_breaks()
 }
@@ -37,7 +47,7 @@ pub fn compat(old: &Schema, new: &Schema) -> Vec<Break> {
 pub struct Compat<'s> {
     old: &'s Schema,
     new: &'s Schema,
-    seen: BTreeSet<(String, String)>,
+    seen: BTreeSet<(Ty, Ty)>,
     breaks: Vec<Break>,
 }
 
@@ -58,7 +68,7 @@ impl<'s> Compat<'s> {
 
     /// Diffs `old` (a type of the old schema) against `new` (a type of the new one); each named pair is diffed once.
     pub fn ty(&mut self, path: &str, old: &Ty, new: &Ty) {
-        let (old, new) = (resolve(self.old, old), resolve(self.new, new));
+        let (old, new) = (self.old.resolve(old), self.new.resolve(new));
         match (&old, &new) {
             (Ty::Option { of: a }, Ty::Option { of: b })
             | (Ty::Seq { of: a }, Ty::Seq { of: b })
@@ -77,7 +87,7 @@ impl<'s> Compat<'s> {
             }
             (Ty::Tuple { of: a }, Ty::Tuple { of: b }) => self.tuple(path, a, b),
             (Ty::Named { name: an, args: aa }, Ty::Named { name: bn, args: ba }) => {
-                let is_first_visit = self.seen.insert((old.to_string(), new.to_string()));
+                let is_first_visit = self.seen.insert((old.clone(), new.clone()));
                 if is_first_visit {
                     self.named(path, an, aa, bn, ba);
                 }
@@ -109,29 +119,62 @@ impl<'s> Compat<'s> {
             (Shape::Struct { fields: a }, Shape::Struct { fields: b }) => self.fields(path, a, old_args, b, new_args),
             (Shape::Enum { variants: a, tag: at, other: ao }, Shape::Enum { variants: b, tag: bt, other: bo }) => {
                 let (before, after) = (indexed(a), indexed(b));
-                self.enum_attrs(path, at.as_deref(), *ao, bt.as_deref(), *bo);
+                let old_other = ao.and_then(|pos| before.get(pos).copied());
+                let new_other = bo.and_then(|pos| after.get(pos).copied());
+                self.enum_attrs(path, at.as_deref(), old_other, bt.as_deref(), new_other);
                 self.variants(path, &before, old_args, &after, new_args);
-                self.added_variant(path, *ao, &before, &after);
+                self.added_variants(path, old_other.map(|(_, variant)| variant), &before, &after);
             }
             _ => self.fail(path, "changed between struct, enum and newtype"),
         }
     }
 
-    fn enum_attrs(&mut self, path: &str, old_tag: Option<&str>, old_other: Option<usize>, new_tag: Option<&str>, new_other: Option<usize>) {
+    fn enum_attrs(
+        &mut self,
+        path: &str,
+        old_tag: Option<&str>,
+        old_other: Option<(u32, &Variant)>,
+        new_tag: Option<&str>,
+        new_other: Option<(u32, &Variant)>,
+    ) {
         if old_tag != new_tag {
             self.fail(path, format!("JSON tag changed from {old_tag:?} to {new_tag:?}"));
         }
-        if old_other != new_other && old_other.is_some() {
-            self.fail(path, "moved or dropped its `other` variant");
+        if let Some((old_index, old_variant)) = old_other {
+            let still_matches = new_other.is_some_and(|(new_index, new_variant)| {
+                new_index == old_index && new_variant.name == old_variant.name
+            });
+            if !still_matches {
+                self.fail(path, "moved or dropped its `other` variant");
+            }
         }
     }
 
-    fn added_variant(&mut self, path: &str, old_other: Option<usize>, old: &[(u32, &Variant)], new: &[(u32, &Variant)]) {
-        let added = new.iter().find(|(index, _)| old.iter().all(|(known, _)| known != index));
-        if let Some((_, added)) = added
-            && old_other.is_none()
-        {
-            self.fail(path, format!("added `{}`, but old readers have no `other` variant", added.name));
+    fn added_variants(
+        &mut self,
+        path: &str,
+        old_other: Option<&Variant>,
+        old: &[(u32, &Variant)],
+        new: &[(u32, &Variant)],
+    ) {
+        for &(index, added) in new {
+            if old.iter().any(|&(known, _)| known == index) {
+                continue;
+            }
+            let Some(fallback) = old_other else {
+                let msg = format!("added `{}`, but old readers have no `other` variant", added.name);
+                self.fail(path, msg);
+                continue;
+            };
+            if let Some(max) = fallback.max_held_index()
+                && index > max
+            {
+                let msg = format!(
+                    "added `{}` with index {index}, exceeding `other` capacity {max}",
+                    added.name,
+                );
+                self.fail(path, msg);
+            }
         }
     }
 
@@ -155,6 +198,14 @@ impl<'s> Compat<'s> {
     }
 
     fn fields(&mut self, path: &str, old: &Fields, old_args: &[Ty], new: &Fields, new_args: &[Ty]) {
+        let style_changed = matches!(
+            (old, new),
+            (Fields::Named(_), Fields::Tuple(_)) | (Fields::Tuple(_), Fields::Named(_))
+        );
+        if style_changed {
+            self.fail(path, "changed between named and tuple fields");
+            return;
+        }
         let (a, b) = (old.as_slice(), new.as_slice());
         for (index, before) in a.iter().enumerate() {
             let at = format!("{path}.{}", label(before, index));
@@ -184,21 +235,6 @@ fn indexed(variants: &[Variant]) -> Vec<(u32, &Variant)> {
 
 fn label(field: &Field, index: usize) -> String {
     if field.name.is_empty() { index.to_string() } else { field.name.clone() }
-}
-
-/// Newtypes are transparent on the wire and in JSON; `Seq<u8>` is how schemas before `Bytes` spelled it.
-fn resolve(schema: &Schema, ty: &Ty) -> Ty {
-    if let Ty::Seq { of } = ty
-        && **of == Ty::U8
-    {
-        return Ty::Bytes;
-    }
-    if let Ty::Named { name, args } = ty
-        && let Some(Def { shape: Shape::Newtype { ty: inner }, .. }) = schema.def(name)
-    {
-        return resolve(schema, &inner.substitute(args));
-    }
-    ty.clone()
 }
 
 #[cfg(test)]
@@ -254,8 +290,43 @@ mod tests {
     fn enum_rules() {
         assert!(compat(&enumeration(&["A", "Other"], Some(1)), &enumeration(&["A", "Other", "B"], Some(1))).is_empty());
         assert_eq!(compat(&enumeration(&["A"], None), &enumeration(&["A", "B"], None)).len(), 1);
+        assert_eq!(compat(&enumeration(&["A"], None), &enumeration(&["A", "B", "C"], None)).len(), 2);
         assert_eq!(compat(&enumeration(&["A", "B"], None), &enumeration(&["B", "A"], None)).len(), 2);
         assert_eq!(compat(&enumeration(&["A", "B"], None), &enumeration(&["A"], None)).len(), 1);
+
+        let other_u8 = Variant {
+            name: "Other".to_owned(),
+            index: Some(1),
+            payload: Payload::Newtype { ty: Ty::U8 },
+        };
+        let u8_other = schema(vec![Def {
+            name: "T".to_owned(),
+            module: "m".to_owned(),
+            params: Vec::new(),
+            shape: Shape::Enum {
+                variants: vec![
+                    Variant { name: "A".to_owned(), index: Some(0), payload: Payload::Unit },
+                    other_u8.clone(),
+                ],
+                tag: None,
+                other: Some(1),
+            },
+        }]);
+        let added_wide = schema(vec![Def {
+            name: "T".to_owned(),
+            module: "m".to_owned(),
+            params: Vec::new(),
+            shape: Shape::Enum {
+                variants: vec![
+                    Variant { name: "A".to_owned(), index: Some(0), payload: Payload::Unit },
+                    other_u8,
+                    Variant { name: "Big".to_owned(), index: Some(300), payload: Payload::Unit },
+                ],
+                tag: None,
+                other: Some(1),
+            },
+        }]);
+        assert_eq!(compat(&u8_other, &added_wide).len(), 1);
     }
 
     #[test]

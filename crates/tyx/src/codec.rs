@@ -62,7 +62,7 @@ pub trait Decode<'de>: Sized {
 
 const PREALLOC_FLOOR_BYTES: usize = 64 * 1024;
 
-fn prealloc<T>(count: usize, r: &Reader<'_>) -> usize {
+pub(crate) fn prealloc<T>(count: usize, r: &Reader<'_>) -> usize {
     count.min(PREALLOC_FLOOR_BYTES.max(r.remaining()) / size_of::<T>().max(1))
 }
 

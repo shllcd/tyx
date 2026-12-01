@@ -4,7 +4,7 @@ extern crate alloc;
 
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -129,7 +129,7 @@ pub enum Payload {
     Fields { fields: Fields },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Ty {
     Unit,
@@ -196,6 +196,7 @@ impl Ty {
             Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::I8 | Self::I16 | Self::I32 | Self::I64 => Some(Value::from(0)),
             Self::F32 | Self::F64 => Some(Value::from(0.0)),
             Self::Str | Self::Bytes => Some(Value::String(String::new())),
+            Self::Seq { of } if **of == Self::U8 => Some(Value::String(String::new())),
             Self::Seq { .. } | Self::Set { .. } => Some(Value::Array(Vec::new())),
             Self::Map { key, .. } if **key == Self::Str => Some(Value::Object(serde_json::Map::new())),
             Self::Map { .. } => Some(Value::Array(Vec::new())),
@@ -215,7 +216,7 @@ impl Ty {
         match self {
             Self::Param { index } => env.get(*index).cloned().unwrap_or_else(|| self.clone()),
             Self::Option { of } => Self::Option { of: Box::new(of.substitute(env)) },
-            Self::Seq { of } => Self::Seq { of: Box::new(of.substitute(env)) },
+            Self::Seq { of } => Self::seq(of.substitute(env)),
             Self::Set { of } => Self::Set { of: Box::new(of.substitute(env)) },
             Self::Array { of, len } => Self::Array { of: Box::new(of.substitute(env)), len: *len },
             Self::Map { key, value } => Self::Map { key: Box::new(key.substitute(env)), value: Box::new(value.substitute(env)) },
@@ -388,30 +389,40 @@ impl TyParser<'_> {
             _ => Err(parser.error(&format!("`{name}` takes one type argument"))),
         };
 
+        let primitive = match name.as_str() {
+            "bool" => Some(Ty::Bool),
+
+            "u8" => Some(Ty::U8),
+            "u16" => Some(Ty::U16),
+            "u32" => Some(Ty::U32),
+            "u64" | "usize" => Some(Ty::U64),
+
+            "i8" => Some(Ty::I8),
+            "i16" => Some(Ty::I16),
+            "i32" => Some(Ty::I32),
+            "i64" | "isize" => Some(Ty::I64),
+
+            "f32" => Some(Ty::F32),
+            "f64" => Some(Ty::F64),
+
+            "str" | "String" => Some(Ty::Str),
+            "Bytes" => Some(Ty::Bytes),
+            "Uuid" => Some(Ty::Uuid),
+            "OffsetDateTime" => Some(Ty::Timestamp),
+            "Json" => Some(Ty::Json),
+            _ => None,
+        };
+        if let Some(ty) = primitive {
+            if !args.is_empty() {
+                return Err(self.error(&format!("`{name}` takes no type arguments")));
+            }
+            return Ok(ty);
+        }
+
         Ok(match name.as_str() {
-            "bool" => Ty::Bool,
-
-            "u8" => Ty::U8,
-            "u16" => Ty::U16,
-            "u32" => Ty::U32,
-            "u64" | "usize" => Ty::U64,
-
-            "i8" => Ty::I8,
-            "i16" => Ty::I16,
-            "i32" => Ty::I32,
-            "i64" | "isize" => Ty::I64,
-
-            "f32" => Ty::F32,
-            "f64" => Ty::F64,
-
-            "str" | "String" => Ty::Str,
-            "Uuid" => Ty::Uuid,
-            "OffsetDateTime" => Ty::Timestamp,
-            "Json" => Ty::Json,
-
             "Box" | "Arc" | "Rc" => *one(&mut args, self)?,
             "Option" => Ty::Option { of: one(&mut args, self)? },
-            "Vec" => Ty::seq(*one(&mut args, self)?),
+            "Vec" | "VecDeque" => Ty::seq(*one(&mut args, self)?),
             "Set" | "HashSet" | "BTreeSet" => Ty::Set { of: one(&mut args, self)? },
             "Map" | "HashMap" | "BTreeMap" => match <[Ty; 2]>::try_from(args) {
                 Ok([key, value]) => Ty::Map { key: Box::new(key), value: Box::new(value) },
@@ -478,13 +489,44 @@ impl Schema {
         self.types.iter().find(|def| def.name == name)
     }
 
+    /// Unwraps transparent newtypes and normalizes `Seq<u8>` to `Bytes`; stops on cyclic newtypes.
+    #[must_use]
+    pub fn resolve(&self, ty: &Ty) -> Ty {
+        const MAX_DEPTH: usize = 64;
+        let mut current = ty.clone();
+        let mut seen = BTreeSet::new();
+        for _ in 0..MAX_DEPTH {
+            if let Ty::Seq { of } = &current
+                && **of == Ty::U8
+            {
+                return Ty::Bytes;
+            }
+            if let Ty::Named { name, args } = &current
+                && seen.insert(current.clone())
+                && let Some(Def { shape: Shape::Newtype { ty: inner }, .. }) = self.def(name)
+            {
+                current = inner.substitute(args);
+                continue;
+            }
+            return current;
+        }
+        current
+    }
+
+    /// The JSON zero value for `ty`, unwrapping transparent newtypes.
+    #[must_use]
+    pub fn zero_value(&self, ty: &Ty) -> Option<serde_json::Value> {
+        self.resolve(ty).zero_value()
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         for def in &self.types {
-            let mut check = |ty: &Ty| self.check_refs(ty, &def.name);
             match &def.shape {
-                Shape::Newtype { ty } => check(ty)?,
-                Shape::Struct { fields } => check_fields(def, fields, &mut check)?,
-                Shape::Enum { variants, other, .. } => check_variants(def, variants, *other, &mut check)?,
+                Shape::Newtype { ty } => self.check_refs(ty, &def.name)?,
+                Shape::Struct { fields } => self.check_fields(def, fields)?,
+                Shape::Enum { variants, tag, other } => {
+                    self.check_variants(def, variants, tag.is_some(), *other)?;
+                }
             }
         }
         Ok(())
@@ -510,7 +552,7 @@ impl Schema {
     }
 
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_default()
+        serde_json::to_string_pretty(self).expect("Schema always serializes to JSON")
     }
 
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
@@ -528,46 +570,52 @@ impl Schema {
     pub fn fingerprint_of(&self, name: &str) -> Option<[u8; 32]> {
         fingerprint::def(self, name)
     }
-}
 
-fn check_variants(
-    def: &Def,
-    variants: &[Variant],
-    other: Option<usize>,
-    check: &mut impl FnMut(&Ty) -> Result<(), Error>,
-) -> Result<(), Error> {
-    let mut indexes: Vec<u32> = variant_indexes(variants.iter().map(|variant| variant.index)).collect();
-    indexes.sort_unstable();
-    if let Some(pair) = indexes.windows(2).find(|pair| pair[0] == pair[1]) {
-        return Err(Error::DuplicateVariantIndex { ty: def.name.clone(), index: pair[0] });
-    }
-
-    if let Some(other) = other.and_then(|other| variants.get(other))
-        && other.payload != Payload::Unit
-        && other.max_held_index().is_none()
-    {
-        return Err(Error::InvalidOther { ty: def.name.clone() });
-    }
-
-    for variant in variants {
-        match &variant.payload {
-            Payload::Unit => {}
-            Payload::Newtype { ty } => check(ty)?,
-            Payload::Fields { fields } => check_fields(def, fields, check)?,
+    fn check_variants(
+        &self,
+        def: &Def,
+        variants: &[Variant],
+        is_tagged: bool,
+        other: Option<usize>,
+    ) -> Result<(), Error> {
+        let pinned = variants.iter().map(|variant| variant.index);
+        let mut indexes: Vec<u32> = variant_indexes(pinned).collect();
+        indexes.sort_unstable();
+        if let Some(pair) = indexes.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(Error::DuplicateVariantIndex { ty: def.name.clone(), index: pair[0] });
         }
-    }
-    Ok(())
-}
 
-fn check_fields(def: &Def, fields: &Fields, check: &mut impl FnMut(&Ty) -> Result<(), Error>) -> Result<(), Error> {
-    if fields.as_slice().iter().filter(|field| field.optional).count() > MAX_OPTIONAL_FIELDS {
-        return Err(Error::TooManyOptional { ty: def.name.clone() });
-    }
-    for field in fields.as_slice() {
-        if field.default && !field.optional && field.ty.zero_value().is_none() {
-            return Err(Error::DefaultWithoutZero { ty: def.name.clone(), field: field.name.clone() });
+        if let Some(other_index) = other {
+            let Some(other_variant) = variants.get(other_index) else {
+                return Err(Error::InvalidOther { ty: def.name.clone() });
+            };
+            let is_unit = other_variant.payload == Payload::Unit;
+            let holds_index = other_variant.max_held_index().is_some();
+            if (!is_unit && !holds_index) || (is_tagged && holds_index) {
+                return Err(Error::InvalidOther { ty: def.name.clone() });
+            }
         }
-        check(&field.ty)?;
+
+        for variant in variants {
+            match &variant.payload {
+                Payload::Unit => {}
+                Payload::Newtype { ty } => self.check_refs(ty, &def.name)?,
+                Payload::Fields { fields } => self.check_fields(def, fields)?,
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn check_fields(&self, def: &Def, fields: &Fields) -> Result<(), Error> {
+        if fields.as_slice().iter().filter(|field| field.optional).count() > MAX_OPTIONAL_FIELDS {
+            return Err(Error::TooManyOptional { ty: def.name.clone() });
+        }
+        for field in fields.as_slice() {
+            if field.default && !field.optional && self.zero_value(&field.ty).is_none() {
+                return Err(Error::DefaultWithoutZero { ty: def.name.clone(), field: field.name.clone() });
+            }
+            self.check_refs(&field.ty, &def.name)?;
+        }
+        Ok(())
+    }
 }

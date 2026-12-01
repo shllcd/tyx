@@ -28,7 +28,3 @@ time = { workspace = true, optional = true }
 tyx-derive.workspace = true
 tyx-ir.workspace = true
 uuid = { workspace = true, optional = true }
-
-[dev-dependencies]
-time = { workspace = true, features = ["macros"] }
-uuid.workspace = true

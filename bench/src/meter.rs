@@ -42,14 +42,14 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
         ALLOC_BYTES.fetch_add(new_size as u64, Relaxed);
-        LIVE.fetch_sub(layout.size(), Relaxed);
         grow(new_size);
+        LIVE.fetch_sub(layout.size(), Relaxed);
         // SAFETY: same contract as `GlobalAlloc::realloc`.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct Op {
     pub ns: f64,
     pub allocs: u64,

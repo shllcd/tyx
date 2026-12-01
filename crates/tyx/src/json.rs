@@ -9,7 +9,7 @@
 //! absent from the object when it is absent on the wire.
 
 use alloc::borrow::ToOwned;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tyx_ir::{Def, Fields, Payload, Schema, Shape, Ty, Variant, variant_indexes};
 
-use crate::codec::json_tag;
+use crate::codec::{json_tag, prealloc};
 use crate::{Decode, Encode, Json, Reader, Writer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +61,29 @@ impl<'s> Codec<'s> {
         let value = cursor.read(&mut r, ty, &[])?;
         if r.is_empty() { Ok(value) } else { Err(cursor.fail(crate::Error::TrailingBytes)) }
     }
+
+    fn resolve(&self, ty: &Ty) -> Ty {
+        const MAX_DEPTH: usize = 64;
+        let mut current = ty.clone();
+        let mut seen = BTreeSet::new();
+        for _ in 0..MAX_DEPTH {
+            if let Ty::Seq { of } = &current
+                && **of == Ty::U8
+            {
+                return Ty::Bytes;
+            }
+            if let Ty::Named { name, args } = &current
+                && seen.insert(current.clone())
+                && let Some(def) = self.types.get(name.as_str()).copied()
+                && let Shape::Newtype { ty: inner } = &def.shape
+            {
+                current = inner.substitute(args);
+                continue;
+            }
+            return current;
+        }
+        current
+    }
 }
 
 struct Cursor<'c, 's> {
@@ -92,9 +115,21 @@ fn parse_hex(text: &str) -> Option<Vec<u8>> {
 }
 
 fn parse_uuid(text: &str) -> Option<[u8; 16]> {
-    let digits: Vec<u8> = text.bytes().filter(|&byte| byte != b'-').collect();
-    if digits.len() != 32 || text.len() != 36 {
+    let bytes = text.as_bytes();
+    if bytes.len() != 36 {
         return None;
+    }
+    if bytes[8] != b'-' || bytes[13] != b'-' || bytes[18] != b'-' || bytes[23] != b'-' {
+        return None;
+    }
+    let mut digits = [0u8; 32];
+    let mut pos = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            continue;
+        }
+        digits[pos] = byte;
+        pos += 1;
     }
     let mut out = [0u8; 16];
     for (slot, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
@@ -143,7 +178,11 @@ impl<'s> Cursor<'_, 's> {
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "ranges are checked by `int`")]
     fn write(&mut self, w: &mut Writer, ty: &Ty, env: &[Ty], value: &Value) -> Result<(), Error> {
         match ty {
-            Ty::Unit => {}
+            Ty::Unit => {
+                if !value.is_null() {
+                    return Err(self.fail("expected null"));
+                }
+            }
             Ty::Bool => value.as_bool().ok_or_else(|| self.fail("expected a boolean"))?.encode(w),
             Ty::U8 => (self.int(value, 0, u8::MAX.into())? as u8).encode(w),
             Ty::I8 => (self.int(value, i8::MIN.into(), i8::MAX.into())? as i8).encode(w),
@@ -163,7 +202,8 @@ impl<'s> Cursor<'_, 's> {
             }
             Ty::F64 => self.float(value)?.encode(w),
             Ty::Str => value.as_str().ok_or_else(|| self.fail("expected a string"))?.encode(w),
-            Ty::Bytes => w.len_prefixed(&value.as_str().and_then(parse_hex).ok_or_else(|| self.fail("expected a hex string"))?),
+            Ty::Bytes => self.write_hex(w, value)?,
+            Ty::Seq { of } if of.substitute(env) == Ty::U8 => self.write_hex(w, value)?,
             Ty::Json => write_json(w, value),
             Ty::Uuid => w.bytes(&value.as_str().and_then(parse_uuid).ok_or_else(|| self.fail("expected a hyphenated uuid"))?),
             Ty::Timestamp => {
@@ -203,6 +243,12 @@ impl<'s> Cursor<'_, 's> {
                 self.write(w, ty, &[], value)?;
             }
         }
+        Ok(())
+    }
+
+    fn write_hex(&self, w: &mut Writer, value: &Value) -> Result<(), Error> {
+        let bytes = value.as_str().and_then(parse_hex).ok_or_else(|| self.fail("expected a hex string"))?;
+        w.len_prefixed(&bytes);
         Ok(())
     }
 
@@ -265,16 +311,24 @@ impl<'s> Cursor<'_, 's> {
             return Err(self.fail(format_args!("missing string `{tag_field}` for `{name}`")));
         };
 
-        let indexes = variant_indexes(variants.iter().map(|variant| variant.index));
-        let found = indexes.zip(variants).find(|(_, variant)| variant.name == variant_name);
-        let Some((index, variant)) = found else {
-            return Err(self.fail(format_args!("`{variant_name}` is not a variant of `{name}`")));
-        };
+        let (index, variant) = self.find_variant(name, variants, variant_name)?;
 
         let mut rest = entries.clone();
         rest.remove(tag_field);
 
         self.scoped(format!(".{variant_name}"), |cursor| cursor.write_tagged_payload(w, index, &variant.payload, args, rest))
+    }
+
+    fn find_variant<'v>(
+        &self,
+        name: &str,
+        variants: &'v [Variant],
+        variant_name: &str,
+    ) -> Result<(u32, &'v Variant), Error> {
+        variant_indexes(variants.iter().map(|variant| variant.index))
+            .zip(variants)
+            .find(|(_, variant)| variant.name == variant_name)
+            .ok_or_else(|| self.fail(format_args!("`{variant_name}` is not a variant of `{name}`")))
     }
 
     fn write_tagged_payload(
@@ -297,7 +351,8 @@ impl<'s> Cursor<'_, 's> {
                 }
                 w.tag(index, true);
                 let frame = w.begin(0);
-                let empty = empty_value(&ty.substitute(args));
+                let resolved = self.codec.resolve(&ty.substitute(args));
+                let empty = empty_value(&resolved);
                 self.write(w, ty, args, &empty)?;
                 w.end(frame);
                 Ok(())
@@ -328,7 +383,10 @@ impl<'s> Cursor<'_, 's> {
     ) -> Result<(), Error> {
         let (variant_name, payload) = match value {
             Value::String(variant) => (variant.as_str(), None),
-            Value::Object(entries) if entries.len() == 1 => entries.iter().next().map(|(k, v)| (k.as_str(), Some(v))).unwrap_or_default(),
+            Value::Object(entries) if entries.len() == 1 => {
+                let Some((k, v)) = entries.iter().next() else { unreachable!("entries.len() == 1") };
+                (k.as_str(), Some(v))
+            }
             _ => return Err(self.fail(format_args!("expected a `{name}` variant name or {{\"Variant\": payload}}"))),
         };
 
@@ -428,6 +486,9 @@ impl<'s> Cursor<'_, 's> {
 
             Ty::Str => Value::String(self.wire(String::decode(r))?),
             Ty::Bytes => Value::String(hex(self.wire(r.len_prefixed())?)),
+            Ty::Seq { of } if of.substitute(env) == Ty::U8 => {
+                Value::String(hex(self.wire(r.len_prefixed())?))
+            }
             Ty::Json => self.wire(read_json(r, Json::MAX_DEPTH))?,
             Ty::Uuid => Value::String(hex_uuid(self.wire(r.array())?)),
             Ty::Timestamp => {
@@ -451,7 +512,7 @@ impl<'s> Cursor<'_, 's> {
                 }
                 Value::Array(items)
             }
-            Ty::Map { key, value } if key.substitute(env) == Ty::Str => self.read_object(r, key, value, env)?,
+            Ty::Map { key, value } if key.substitute(env) == Ty::Str => self.read_object(r, value, env)?,
             Ty::Map { key, value } => self.read_pairs(r, key, value, env)?,
             Ty::Named { name, args } => {
                 let args: Vec<Ty> = args.iter().map(|ty| ty.substitute(env)).collect();
@@ -472,11 +533,11 @@ impl<'s> Cursor<'_, 's> {
         Ok(items)
     }
 
-    fn read_object(&mut self, r: &mut Reader<'_>, key: &Ty, value: &Ty, env: &[Ty]) -> Result<Value, Error> {
+    fn read_object(&mut self, r: &mut Reader<'_>, value: &Ty, env: &[Ty]) -> Result<Value, Error> {
         let count = self.wire(r.count())?;
         let mut entries = Map::new();
         for _ in 0..count {
-            let Value::String(name) = self.read(r, key, env)? else { unreachable!("str decodes to a string") };
+            let name = self.wire(String::decode(r))?;
             let item = self.scoped(format!(".{name}"), |cursor| cursor.read(r, value, env))?;
             entries.insert(name, item);
         }
@@ -537,6 +598,11 @@ impl<'s> Cursor<'_, 's> {
             (false, Some(_)) => Err(self.fail("internally tagged enum cannot hold an unknown index")),
             (true, None) => Ok(Value::String(fallback.name.clone())),
             (false, None) => {
+                if let Some(max) = fallback.max_held_index()
+                    && index > max
+                {
+                    return Err(self.fail(format_args!("`{name}` has no variant {index}")));
+                }
                 let entry = (fallback.name.clone(), Value::from(index));
                 Ok(Value::Object(Map::from_iter([entry])))
             }
@@ -582,13 +648,12 @@ impl<'s> Cursor<'_, 's> {
     }
 
     fn is_unit_payload(&self, ty: &Ty, env: &[Ty]) -> bool {
-        match ty.substitute(env) {
+        match self.codec.resolve(&ty.substitute(env)) {
             Ty::Unit => true,
-            Ty::Named { name, args } => match self.codec.types.get(name.as_str()).map(|def| &def.shape) {
-                Some(Shape::Struct { fields: Fields::Tuple(fields) }) => fields.is_empty(),
-                Some(Shape::Newtype { ty }) => self.is_unit_payload(ty, &args),
-                _ => false,
-            },
+            Ty::Named { name, .. } => matches!(
+                self.codec.types.get(name.as_str()).map(|def| &def.shape),
+                Some(Shape::Struct { fields: Fields::Tuple(fields) }) if fields.is_empty()
+            ),
             _ => false,
         }
     }
@@ -614,7 +679,7 @@ impl<'s> Cursor<'_, 's> {
             let segment = if field.name.is_empty() { format!("[{index}]") } else { format!(".{}", field.name) };
             let value = match bit {
                 Some(bit) if mask & (1u64 << bit) == 0 => None,
-                _ if field.default && body.is_empty() => Some(field.ty.substitute(env).zero_value().unwrap_or_default()),
+                _ if field.default && body.is_empty() => Some(self.default_value(field, env)?),
                 _ => Some(self.scoped(segment, |cursor| cursor.read(&mut body, &field.ty, env))?),
             };
             match fields {
@@ -626,6 +691,13 @@ impl<'s> Cursor<'_, 's> {
             Fields::Named(_) => Value::Object(named),
             Fields::Tuple(_) => Value::Array(items),
         })
+    }
+
+    fn default_value(&self, field: &tyx_ir::Field, env: &[Ty]) -> Result<Value, Error> {
+        let resolved = self.codec.resolve(&field.ty.substitute(env));
+        resolved
+            .zero_value()
+            .ok_or_else(|| self.fail(format_args!("default field `{}` has no zero value", field.name)))
     }
 }
 
@@ -698,12 +770,21 @@ fn read_json(r: &mut Reader<'_>, depth_left: usize) -> Result<Value, crate::Erro
         json_tag::STR => Value::String(String::decode(r)?),
         json_tag::ARRAY => {
             let depth_left = depth_left.checked_sub(1).ok_or(crate::Error::JsonTooDeep)?;
-            (0..r.count()?).map(|_| read_json(r, depth_left)).collect::<Result<_, _>>()?
+            let count = r.count()?;
+            let mut items = Vec::with_capacity(prealloc::<Value>(count, r));
+            for _ in 0..count {
+                items.push(read_json(r, depth_left)?);
+            }
+            Value::Array(items)
         }
         json_tag::OBJECT => {
             let depth_left = depth_left.checked_sub(1).ok_or(crate::Error::JsonTooDeep)?;
-            let members = (0..r.count()?).map(|_| Ok((String::decode(r)?, read_json(r, depth_left)?)));
-            Value::Object(members.collect::<Result<_, crate::Error>>()?)
+            let count = r.count()?;
+            let mut members = Map::with_capacity(prealloc::<(String, Value)>(count, r));
+            for _ in 0..count {
+                members.insert(String::decode(r)?, read_json(r, depth_left)?);
+            }
+            Value::Object(members)
         }
         tag => return Err(crate::Error::InvalidJsonTag(tag)),
     })
