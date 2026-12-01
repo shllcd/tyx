@@ -9,6 +9,8 @@ The release workflow derives the version from them: `Breaking` or `Removed` bump
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 ### Added
 
 - `Encode::size_hint`, with implementations for strings, byte slices, arrays, `Cow`, `Vec` and derived types; `to_vec` reserves the hinted capacity.

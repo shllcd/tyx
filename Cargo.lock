@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "tyx"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "codspeed-divan-compat",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "tyx-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bincode",
  "bitcode",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "tyx-derive"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "tyx-ir"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "serde",
@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "zerocopy"
