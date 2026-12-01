@@ -22,7 +22,20 @@ pub use wire::{Error, Frame, Reader, Writer};
 
 #[must_use]
 pub fn to_vec<T: Encode + ?Sized>(value: &T) -> Vec<u8> {
-    let mut w = Writer::new();
+    match value.size_hint() {
+        Some(capacity) => to_vec_with_capacity(value, capacity),
+        None => {
+            let mut w = Writer::new();
+            value.encode(&mut w);
+            w.into_vec()
+        }
+    }
+}
+
+/// Encodes `value` into a fresh buffer with at least `capacity` bytes reserved.
+#[must_use]
+pub fn to_vec_with_capacity<T: Encode + ?Sized>(value: &T, capacity: usize) -> Vec<u8> {
+    let mut w = Writer::with_capacity(capacity);
     value.encode(&mut w);
     w.into_vec()
 }
@@ -44,6 +57,9 @@ pub fn from_slice<'de, T: Decode<'de>>(bytes: &'de [u8]) -> Result<T, Error> {
 pub mod __private {
     pub use alloc::borrow::ToOwned;
     pub use alloc::vec;
+    pub fn varint_len(value: u64) -> usize {
+        crate::wire::varint_len(value)
+    }
     #[cfg(feature = "export")]
     pub use crate::schema::Export;
     #[cfg(feature = "export")]

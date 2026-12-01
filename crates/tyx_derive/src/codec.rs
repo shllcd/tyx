@@ -27,7 +27,7 @@ fn destructure(path: &TokenStream, set: &FieldSet) -> TokenStream {
     quote!(#path { #(#bindings,)* .. })
 }
 
-fn encode_fields(set: &FieldSet) -> TokenStream {
+fn mask_expr(set: &FieldSet) -> TokenStream {
     let mut bits: Vec<TokenStream> = set
         .optional_bits()
         .map(|(bit, field)| {
@@ -35,12 +35,15 @@ fn encode_fields(set: &FieldSet) -> TokenStream {
             quote!(| (u64::from(#binding.is_some()) << #bit))
         })
         .collect();
-    let unknown = set.unknown().map(|field| {
+    if let Some(field) = set.unknown() {
         let binding = &field.binding;
         bits.push(quote!(| #binding.mask));
-        quote!(w.bytes(&#binding.bytes);)
-    });
+    }
+    quote!(0u64 #(#bits)*)
+}
 
+fn encode_fields(set: &FieldSet) -> TokenStream {
+    let mask = mask_expr(set);
     let writes = set.wired().map(|field| {
         let binding = &field.binding;
         let with = field.attrs.with.as_ref();
@@ -52,12 +55,98 @@ fn encode_fields(set: &FieldSet) -> TokenStream {
             quote!(#call;)
         }
     });
+    let unknown = set.unknown().map(|field| {
+        let binding = &field.binding;
+        quote!(w.bytes(&#binding.bytes);)
+    });
 
     quote! {
-        let frame = w.begin(0u64 #(#bits)*);
+        let frame = w.begin(#mask);
         #(#writes)*
         #unknown
         w.end(frame);
+    }
+}
+
+fn size_hint_value(value: TokenStream, with: Option<&syn::Path>) -> TokenStream {
+    match with {
+        Some(_) => quote!(::core::option::Option::None),
+        None => quote!(__tyx::Encode::size_hint(#value)),
+    }
+}
+
+fn size_hint_fields(set: &FieldSet) -> TokenStream {
+    let mask = mask_expr(set);
+    let wires = set.wired().map(|field| {
+        let binding = &field.binding;
+        if field.optional_inner.is_some() {
+            let hint = size_hint_value(quote!(value), field.attrs.with.as_ref());
+            quote! {
+                if let ::core::option::Option::Some(value) = #binding {
+                    __size = __size.checked_add((#hint)?)?;
+                }
+            }
+        } else {
+            let hint = size_hint_value(quote!(#binding), field.attrs.with.as_ref());
+            quote!(__size = __size.checked_add((#hint)?)?;)
+        }
+    });
+    let unknown = set.unknown().map(|field| {
+        let binding = &field.binding;
+        quote!(__size = __size.checked_add(#binding.bytes.len())?;)
+    });
+
+    quote! {
+        {
+            let mut __size = 0usize;
+            let __mask = #mask;
+            if __mask != 0 {
+                __size = __size.checked_add(__tyx::__private::varint_len(__mask))?;
+            }
+            #(#wires)*
+            #unknown
+            let __header = ((u64::try_from(__size).ok()?) << 1) | u64::from(__mask != 0);
+            __size.checked_add(__tyx::__private::varint_len(__header))
+        }
+    }
+}
+
+fn size_hint_arm(variant: &VariantInfo) -> TokenStream {
+    let variant_ident = &variant.ident;
+    let index = variant.index;
+    match &variant.kind {
+        _ if variant.holds_index() => {
+            quote! {
+                Self::#variant_ident(index) => ::core::option::Option::Some(
+                    __tyx::__private::varint_len(u64::from(*index) << 1)
+                ),
+            }
+        }
+        VariantKind::Unit => {
+            quote!(Self::#variant_ident => ::core::option::Option::Some(__tyx::__private::varint_len((#index as u64) << 1)),)
+        }
+        VariantKind::Newtype(inner) => {
+            let hint = size_hint_value(quote!(value), inner.with.as_ref());
+            quote! {
+                Self::#variant_ident(value) => {
+                    let __inner = #hint?;
+                    let __frame = __inner.checked_add(
+                        __tyx::__private::varint_len((u64::try_from(__inner).ok()?) << 1)
+                    )?;
+                    __frame.checked_add(__tyx::__private::varint_len((#index as u64) << 1 | 1))
+                }
+            }
+        }
+        VariantKind::Fields(set) => {
+            let pattern = destructure(&quote!(Self::#variant_ident), set);
+            let fields = size_hint_fields(set);
+            quote! {
+                #pattern => {
+                    let __frame = (#fields)?;
+                    __frame.checked_add(__tyx::__private::varint_len((#index as u64) << 1 | 1))
+                }
+            }
+        }
     }
 }
 
@@ -111,11 +200,32 @@ pub(crate) fn expand_encode(input: &DeriveInput, body: &Body) -> TokenStream {
             quote!(match self { #(#arms)* })
         }
     };
+    let size_hint = match body {
+        Body::Newtype(inner) => size_hint_value(quote!(&self.0), inner.with.as_ref()),
+        Body::Struct(set) => {
+            let pattern = destructure(&quote!(Self), set);
+            let fields = size_hint_fields(set);
+            quote! {
+                let #pattern = self;
+                #fields
+            }
+        }
+        Body::Enum(variants) if variants.is_empty() => quote!(match *self {}),
+        Body::Enum(variants) => {
+            let arms = variants.iter().map(size_hint_arm);
+            quote!(match self { #(#arms)* })
+        }
+    };
     quote! {
         impl #impl_generics __tyx::Encode for #ident #ty_generics #where_clause {
             #[inline]
             fn encode(&self, w: &mut __tyx::Writer) {
                 #encode
+            }
+
+            #[inline]
+            fn size_hint(&self) -> ::core::option::Option<usize> {
+                #size_hint
             }
         }
     }
@@ -199,10 +309,7 @@ fn decode_fallback(name: &str, variants: &[VariantInfo]) -> TokenStream {
 }
 
 fn decode_enum(name: &str, variants: &[VariantInfo]) -> TokenStream {
-    let arms = variants
-        .iter()
-        .filter(|variant| !variant.holds_index())
-        .map(|variant| decode_arm(name, variant));
+    let arms = variants.iter().filter(|variant| !variant.holds_index()).map(|variant| decode_arm(name, variant));
     let skip_payload = quote!(if has_payload {
         r.skip_frame()?;
     });
@@ -249,9 +356,7 @@ pub(crate) fn expand_decode(input: &DeriveInput, name: &str, body: &Body) -> Tok
             .iter()
             .flat_map(|variant| match &variant.kind {
                 VariantKind::Unit => Vec::new(),
-                VariantKind::Newtype(inner) => {
-                    inner.with.is_none().then_some(&inner.ty).into_iter().collect()
-                }
+                VariantKind::Newtype(inner) => inner.with.is_none().then_some(&inner.ty).into_iter().collect(),
                 VariantKind::Fields(set) => decoded_field_types(set),
             })
             .collect(),

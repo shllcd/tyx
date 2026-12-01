@@ -3,6 +3,10 @@ use core::fmt;
 
 const MAX_VARINT_BYTES: usize = 10;
 
+pub(crate) fn varint_len(value: u64) -> usize {
+    (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
+}
+
 fn encode_varint_bytes(mut value: u64) -> ([u8; MAX_VARINT_BYTES], usize) {
     let mut encoded = [0u8; MAX_VARINT_BYTES];
     let mut len = 0;
@@ -175,7 +179,6 @@ impl Writer {
         }
     }
 
-    #[cold]
     fn widen_header(&mut self, start: usize, header: u64) {
         let (encoded, len) = encode_varint_bytes(header);
         let extra = len - 1;

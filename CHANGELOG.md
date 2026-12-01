@@ -9,6 +9,15 @@ The release workflow derives the version from them: `Breaking` or `Removed` bump
 
 ## [Unreleased]
 
+### Added
+
+- `Encode::size_hint`, with implementations for strings, byte slices, arrays, `Cow`, `Vec` and derived types; `to_vec` reserves the hinted capacity.
+- `to_vec_with_capacity` for callers that know the encoded size.
+
+### Changed
+
+- Frame-header widening is no longer marked cold, and `to_vec` of values with a size hint no longer grows its buffer.
+
 ## [0.2.0] - 2026-11-16
 
 ### Breaking

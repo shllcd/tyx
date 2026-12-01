@@ -1138,6 +1138,7 @@ name = "tyx"
 version = "0.2.0"
 dependencies = [
  "bytes",
+ "codspeed-divan-compat",
  "inventory",
  "serde_json",
  "time",

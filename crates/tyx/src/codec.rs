@@ -8,10 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::marker::PhantomData;
-use core::num::{
-    NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroIsize,
-    NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize,
-};
+use core::num::{NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroIsize, NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 #[cfg(feature = "std")]
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "std")]
@@ -19,6 +16,11 @@ use std::hash::{BuildHasher, Hash};
 
 pub trait Encode {
     fn encode(&self, w: &mut Writer);
+
+    /// Estimated number of bytes [`Encode::encode`] writes, when the type can bound it.
+    fn size_hint(&self) -> Option<usize> {
+        None
+    }
 
     #[doc(hidden)]
     #[inline]
@@ -100,6 +102,11 @@ impl<'a> UnknownRef<'a> {
 impl Encode for () {
     #[inline]
     fn encode(&self, _: &mut Writer) {}
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        Some(0)
+    }
 }
 
 impl Decode<'_> for () {
@@ -113,6 +120,11 @@ impl Encode for bool {
     #[inline]
     fn encode(&self, w: &mut Writer) {
         w.byte(u8::from(*self));
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        Some(1)
     }
 }
 
@@ -131,6 +143,11 @@ impl Encode for u8 {
     #[inline]
     fn encode(&self, w: &mut Writer) {
         w.byte(*self);
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        Some(1)
     }
 
     #[inline]
@@ -161,6 +178,11 @@ impl Encode for i8 {
     fn encode(&self, w: &mut Writer) {
         w.byte(*self as u8);
     }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        Some(1)
+    }
 }
 
 impl Decode<'_> for i8 {
@@ -176,6 +198,11 @@ macro_rules! unsigned {
             #[inline]
             fn encode(&self, w: &mut Writer) {
                 w.varint(*self as u64);
+            }
+
+            #[inline]
+            fn size_hint(&self) -> Option<usize> {
+                Some(crate::wire::varint_len(*self as u64))
             }
         }
 
@@ -194,6 +221,12 @@ macro_rules! signed {
             #[inline]
             fn encode(&self, w: &mut Writer) {
                 w.zigzag(*self as i64);
+            }
+
+            #[inline]
+            fn size_hint(&self) -> Option<usize> {
+                let value = *self as i64;
+                Some(crate::wire::varint_len(((value << 1) ^ (value >> 63)) as u64))
             }
         }
 
@@ -215,6 +248,11 @@ macro_rules! non_zero {
             #[inline]
             fn encode(&self, w: &mut Writer) {
                 self.get().encode(w);
+            }
+
+            #[inline]
+            fn size_hint(&self) -> Option<usize> {
+                self.get().size_hint()
             }
         }
 
@@ -239,6 +277,11 @@ macro_rules! float {
             fn encode(&self, w: &mut Writer) {
                 w.bytes(&self.to_le_bytes());
             }
+
+            #[inline]
+            fn size_hint(&self) -> Option<usize> {
+                Some(size_of::<$ty>())
+            }
         }
 
         impl Decode<'_> for $ty {
@@ -256,6 +299,11 @@ impl Encode for str {
     #[inline]
     fn encode(&self, w: &mut Writer) {
         w.len_prefixed(self.as_bytes());
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        crate::wire::varint_len(self.len() as u64).checked_add(self.len())
     }
 }
 
@@ -291,6 +339,11 @@ impl Encode for String {
     #[inline]
     fn encode(&self, w: &mut Writer) {
         self.as_str().encode(w);
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        self.as_str().size_hint()
     }
 }
 
@@ -424,6 +477,11 @@ macro_rules! pointer {
             fn encode(&self, w: &mut Writer) {
                 (**self).encode(w);
             }
+
+            #[inline]
+            fn size_hint(&self) -> Option<usize> {
+                (**self).size_hint()
+            }
         }
 
         impl<'de, T: Decode<'de>> Decode<'de> for $ptr<T> {
@@ -442,12 +500,22 @@ impl<T: Encode + ?Sized> Encode for &T {
     fn encode(&self, w: &mut Writer) {
         (**self).encode(w);
     }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        (**self).size_hint()
+    }
 }
 
 impl<T: Encode + ToOwned + ?Sized> Encode for Cow<'_, T> {
     #[inline]
     fn encode(&self, w: &mut Writer) {
         (**self).encode(w);
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        (**self).size_hint()
     }
 }
 
@@ -457,12 +525,25 @@ impl<T: Encode> Encode for [T] {
         w.varint(self.len() as u64);
         T::encode_slice(self, w);
     }
+
+    fn size_hint(&self) -> Option<usize> {
+        let mut size = crate::wire::varint_len(self.len() as u64);
+        for item in self {
+            size = size.checked_add(item.size_hint()?)?;
+        }
+        Some(size)
+    }
 }
 
 impl<T: Encode> Encode for Vec<T> {
     #[inline]
     fn encode(&self, w: &mut Writer) {
         self.as_slice().encode(w);
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        self.as_slice().size_hint()
     }
 }
 
@@ -566,6 +647,11 @@ impl<T> Encode for SeqRef<'_, T> {
         w.varint(self.len as u64);
         w.bytes(self.bytes);
     }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        crate::wire::varint_len(self.len as u64).checked_add(self.bytes.len())
+    }
 }
 
 impl<'de: 'a, 'a, T: Decode<'a>> Decode<'de> for SeqRef<'a, T> {
@@ -609,6 +695,14 @@ impl<T: Encode, const N: usize> Encode for [T; N] {
     fn encode(&self, w: &mut Writer) {
         T::encode_slice(self, w);
     }
+
+    fn size_hint(&self) -> Option<usize> {
+        let mut size = 0usize;
+        for item in self {
+            size = size.checked_add(item.size_hint()?)?;
+        }
+        Some(size)
+    }
 }
 
 impl<'de, T: Decode<'de>, const N: usize> Decode<'de> for [T; N] {
@@ -627,6 +721,14 @@ impl<T: Encode> Encode for Option<T> {
                 w.byte(1);
                 value.encode(w);
             }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        match self {
+            None => Some(1),
+            Some(value) => value.size_hint()?.checked_add(1),
         }
     }
 }
@@ -734,6 +836,14 @@ macro_rules! tuple {
                 let ($($name,)+) = self;
                 $($name.encode(w);)+
             }
+
+            #[allow(non_snake_case, reason = "bindings reuse the type parameter names")]
+            fn size_hint(&self) -> Option<usize> {
+                let ($($name,)+) = self;
+                let mut size = 0usize;
+                $(size = size.checked_add($name.size_hint()?)?;)+
+                Some(size)
+            }
         }
 
         impl<'de, $($name: Decode<'de>),+> Decode<'de> for ($($name,)+) {
@@ -758,6 +868,11 @@ impl Encode for bytes::Bytes {
     fn encode(&self, w: &mut Writer) {
         w.len_prefixed(self);
     }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        crate::wire::varint_len(self.len() as u64).checked_add(self.len())
+    }
 }
 
 #[cfg(feature = "bytes")]
@@ -773,6 +888,11 @@ impl Encode for uuid::Uuid {
     #[inline]
     fn encode(&self, w: &mut Writer) {
         w.bytes(self.as_bytes());
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        Some(16)
     }
 }
 
