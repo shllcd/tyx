@@ -571,13 +571,7 @@ impl Schema {
         fingerprint::def(self, name)
     }
 
-    fn check_variants(
-        &self,
-        def: &Def,
-        variants: &[Variant],
-        is_tagged: bool,
-        other: Option<usize>,
-    ) -> Result<(), Error> {
+    fn check_variants(&self, def: &Def, variants: &[Variant], is_tagged: bool, other: Option<usize>) -> Result<(), Error> {
         let pinned = variants.iter().map(|variant| variant.index);
         let mut indexes: Vec<u32> = variant_indexes(pinned).collect();
         indexes.sort_unstable();

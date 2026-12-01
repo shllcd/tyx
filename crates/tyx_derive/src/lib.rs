@@ -32,11 +32,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let name = attrs.name.clone().unwrap_or_else(|| input.ident.unraw().to_string());
     let describe = ir::expand_type(input, &attrs, &name, &body);
     let encode = codec::expand_encode(input, &body);
-    let decode = if attrs.encode_only {
-        TokenStream::new()
-    } else {
-        codec::expand_decode(input, &name, &body)
-    };
+    let decode = if attrs.encode_only { TokenStream::new() } else { codec::expand_decode(input, &name, &body) };
     let export = ir::expand_export(input);
     let krate = attrs.krate.map_or_else(|| quote!(::tyx), |path| quote!(#path));
     Ok(quote! {

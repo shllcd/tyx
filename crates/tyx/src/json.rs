@@ -319,12 +319,7 @@ impl<'s> Cursor<'_, 's> {
         self.scoped(format!(".{variant_name}"), |cursor| cursor.write_tagged_payload(w, index, &variant.payload, args, rest))
     }
 
-    fn find_variant<'v>(
-        &self,
-        name: &str,
-        variants: &'v [Variant],
-        variant_name: &str,
-    ) -> Result<(u32, &'v Variant), Error> {
+    fn find_variant<'v>(&self, name: &str, variants: &'v [Variant], variant_name: &str) -> Result<(u32, &'v Variant), Error> {
         variant_indexes(variants.iter().map(|variant| variant.index))
             .zip(variants)
             .find(|(_, variant)| variant.name == variant_name)
@@ -486,9 +481,7 @@ impl<'s> Cursor<'_, 's> {
 
             Ty::Str => Value::String(self.wire(String::decode(r))?),
             Ty::Bytes => Value::String(hex(self.wire(r.len_prefixed())?)),
-            Ty::Seq { of } if of.substitute(env) == Ty::U8 => {
-                Value::String(hex(self.wire(r.len_prefixed())?))
-            }
+            Ty::Seq { of } if of.substitute(env) == Ty::U8 => Value::String(hex(self.wire(r.len_prefixed())?)),
             Ty::Json => self.wire(read_json(r, Json::MAX_DEPTH))?,
             Ty::Uuid => Value::String(hex_uuid(self.wire(r.array())?)),
             Ty::Timestamp => {
@@ -695,9 +688,7 @@ impl<'s> Cursor<'_, 's> {
 
     fn default_value(&self, field: &tyx_ir::Field, env: &[Ty]) -> Result<Value, Error> {
         let resolved = self.codec.resolve(&field.ty.substitute(env));
-        resolved
-            .zero_value()
-            .ok_or_else(|| self.fail(format_args!("default field `{}` has no zero value", field.name)))
+        resolved.zero_value().ok_or_else(|| self.fail(format_args!("default field `{}` has no zero value", field.name)))
     }
 }
 

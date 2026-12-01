@@ -4,10 +4,7 @@ use syn::ext::IdentExt;
 use syn::visit_mut::VisitMut;
 use syn::{DeriveInput, GenericParam, Generics, Ident, Type, parse_quote};
 
-use crate::parse::{
-    Body, ContainerAttrs, FieldInfo, FieldSet, VariantInfo, VariantKind, quote_option,
-    screaming_snake_case, with_bound,
-};
+use crate::parse::{Body, ContainerAttrs, FieldInfo, FieldSet, VariantInfo, VariantKind, quote_option, screaming_snake_case, with_bound};
 
 struct SubstituteParams<'a>(&'a [Ident]);
 
@@ -81,12 +78,7 @@ fn describe_variant(params: &[Ident], attrs: &ContainerAttrs, variant: &VariantI
     })
 }
 
-pub(crate) fn expand_type(
-    input: &DeriveInput,
-    attrs: &ContainerAttrs,
-    name: &str,
-    body: &Body,
-) -> TokenStream {
+pub(crate) fn expand_type(input: &DeriveInput, attrs: &ContainerAttrs, name: &str, body: &Body) -> TokenStream {
     let ident = &input.ident;
     let params = type_param_names(&input.generics);
     let generics = with_bound(&input.generics, &quote!(__tyx::Type));
@@ -102,10 +94,7 @@ pub(crate) fn expand_type(
         }
         Body::Enum(variants) => {
             let entries = variants.iter().map(|variant| describe_variant(&params, attrs, variant));
-            let owned_tag = attrs
-                .tag
-                .as_ref()
-                .map(|tag| quote!(__tyx::__private::ToOwned::to_owned(#tag)));
+            let owned_tag = attrs.tag.as_ref().map(|tag| quote!(__tyx::__private::ToOwned::to_owned(#tag)));
             let tag = quote_option(owned_tag);
             let other = quote_option(variants.iter().position(|variant| variant.is_other));
             quote!(__tyx::ir::Shape::Enum {

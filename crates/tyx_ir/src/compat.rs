@@ -29,11 +29,7 @@ pub fn compat(old: &Schema, new: &Schema) -> Vec<Break> {
     for old_def in &old.types {
         let Some(new_def) = new.def(&old_def.name) else { continue };
         if old_def.params.len() != new_def.params.len() {
-            let msg = format!(
-                "type parameter count changed from {} to {}",
-                old_def.params.len(),
-                new_def.params.len(),
-            );
+            let msg = format!("type parameter count changed from {} to {}", old_def.params.len(), new_def.params.len(),);
             diff.fail(&old_def.name, msg);
             continue;
         }
@@ -141,22 +137,15 @@ impl<'s> Compat<'s> {
             self.fail(path, format!("JSON tag changed from {old_tag:?} to {new_tag:?}"));
         }
         if let Some((old_index, old_variant)) = old_other {
-            let still_matches = new_other.is_some_and(|(new_index, new_variant)| {
-                new_index == old_index && new_variant.name == old_variant.name
-            });
+            let still_matches =
+                new_other.is_some_and(|(new_index, new_variant)| new_index == old_index && new_variant.name == old_variant.name);
             if !still_matches {
                 self.fail(path, "moved or dropped its `other` variant");
             }
         }
     }
 
-    fn added_variants(
-        &mut self,
-        path: &str,
-        old_other: Option<&Variant>,
-        old: &[(u32, &Variant)],
-        new: &[(u32, &Variant)],
-    ) {
+    fn added_variants(&mut self, path: &str, old_other: Option<&Variant>, old: &[(u32, &Variant)], new: &[(u32, &Variant)]) {
         for &(index, added) in new {
             if old.iter().any(|&(known, _)| known == index) {
                 continue;
@@ -169,10 +158,7 @@ impl<'s> Compat<'s> {
             if let Some(max) = fallback.max_held_index()
                 && index > max
             {
-                let msg = format!(
-                    "added `{}` with index {index}, exceeding `other` capacity {max}",
-                    added.name,
-                );
+                let msg = format!("added `{}` with index {index}, exceeding `other` capacity {max}", added.name,);
                 self.fail(path, msg);
             }
         }
@@ -198,10 +184,7 @@ impl<'s> Compat<'s> {
     }
 
     fn fields(&mut self, path: &str, old: &Fields, old_args: &[Ty], new: &Fields, new_args: &[Ty]) {
-        let style_changed = matches!(
-            (old, new),
-            (Fields::Named(_), Fields::Tuple(_)) | (Fields::Tuple(_), Fields::Named(_))
-        );
+        let style_changed = matches!((old, new), (Fields::Named(_), Fields::Tuple(_)) | (Fields::Tuple(_), Fields::Named(_)));
         if style_changed {
             self.fail(path, "changed between named and tuple fields");
             return;
@@ -294,20 +277,13 @@ mod tests {
         assert_eq!(compat(&enumeration(&["A", "B"], None), &enumeration(&["B", "A"], None)).len(), 2);
         assert_eq!(compat(&enumeration(&["A", "B"], None), &enumeration(&["A"], None)).len(), 1);
 
-        let other_u8 = Variant {
-            name: "Other".to_owned(),
-            index: Some(1),
-            payload: Payload::Newtype { ty: Ty::U8 },
-        };
+        let other_u8 = Variant { name: "Other".to_owned(), index: Some(1), payload: Payload::Newtype { ty: Ty::U8 } };
         let u8_other = schema(vec![Def {
             name: "T".to_owned(),
             module: "m".to_owned(),
             params: Vec::new(),
             shape: Shape::Enum {
-                variants: vec![
-                    Variant { name: "A".to_owned(), index: Some(0), payload: Payload::Unit },
-                    other_u8.clone(),
-                ],
+                variants: vec![Variant { name: "A".to_owned(), index: Some(0), payload: Payload::Unit }, other_u8.clone()],
                 tag: None,
                 other: Some(1),
             },
